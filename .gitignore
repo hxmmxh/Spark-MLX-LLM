@@ -237,4 +237,5 @@ tests
 !/tests/test_kv_cache.py
 
 # QSA block-selection regression coverage.
+!/tests/test_qsa_score.py
 !/tests/test_qsa_topk.py
