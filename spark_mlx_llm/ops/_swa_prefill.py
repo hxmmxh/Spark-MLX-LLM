@@ -6,6 +6,8 @@ from pathlib import Path
 
 import mlx.core as mx
 
+from ._head_gate import _GATE
+
 _HEADER = "mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h"
 
 _PARAMS = r"""
@@ -71,7 +73,24 @@ _WINDOW_MASK = r"""
 """
 
 
-def _source():
+_GATED_STORE = r"""
+  for (short i = 0; i < kRowsPT; ++i) {
+    // The padded rows in the final Q tile have no corresponding gate.
+    const uint row = min(uint(tid.x * BQ + tm + sm + i * otile_t::kFragRowsJump),
+                         uint(QL - 1));
+    const float gate = float(head_gate(gates[row * HEADS + tid.y]));
+    for (short d = 0; d < TDh; ++d) {
+      auto& frag = Otile.frag_at(0, d);
+      for (short j = 0; j < otile_t::kFragThrCols; ++j) {
+        const short idx = i * otile_t::kFragThrCols + j;
+        frag[idx] = float(bfloat16_t(frag[idx])) * gate;
+      }
+    }
+  }
+"""
+
+
+def _source(window=True, warps=4, gated=False):
     # MLX supplies the NAX fragment layout and online softmax through its
     # installed Metal headers. Retain its Q/K tail loads and causal masking.
     root = Path(mx.__file__).parent / "include"
@@ -103,19 +122,27 @@ def _source():
     old_mask = "    // Other masking as needed"
     if body.count(old_loop) != 1 or body.count(old_mask) != 1:
         raise ValueError("Unexpected MLX D256 attention source")
-    body = body.replace(old_loop, _SKIP).replace(old_mask, _WINDOW_MASK + "\n" + old_mask)
-    return header, _PARAMS + body
+    if window:
+        body = body.replace(old_loop, _SKIP).replace(old_mask, _WINDOW_MASK + "\n" + old_mask)
+    if gated:
+        normalize = "Otile.template row_bin_op<MulOp>(rcp);"
+        if body.count(normalize) != 1:
+            raise ValueError("Unexpected MLX D256 attention epilogue")
+        body = body.replace(normalize, normalize + _GATED_STORE)
+        header += _GATE
+    params = _PARAMS.replace("BQ = 64", f"BQ = {16 * warps}").replace("WM = 4", f"WM = {warps}")
+    return header, params + body
 
 
 @cache
-def _kernel():
+def _kernel(window=True, warps=4, gated=False):
     try:
-        header, source = _source()
+        header, source = _source(window, warps, gated)
     except (OSError, ValueError, IndexError):
         return None
     return mx.fast.metal_kernel(
-        name="spark3_swa_prefill_skip_kv",
-        input_names=["q", "k", "v"],
+        name=f"spark3_gated_prefill_{int(window)}_{warps}" if gated else "spark3_swa_prefill_skip_kv",
+        input_names=["q", "k", "v", "gates"] if gated else ["q", "k", "v"],
         output_names=["out"],
         header=header,
         source=source,
@@ -155,3 +182,20 @@ def try_prefill(q, k, v):
         output_shapes=[(1, ql, heads, dim)],
         output_dtypes=[q.dtype],
     )[0].transpose(0, 2, 1, 3)
+
+
+def gated_prefill(q, k, v, gates, *, window=False, warps=4):
+    """Write normalized BF16 heads times their gates directly in token order."""
+    kernel = _kernel(window, warps, True)
+    if kernel is None:
+        return None
+    rows = q.shape[2]
+    tile, threads = warps * 16, warps * 64
+    return kernel(
+        inputs=[q, k, v, gates],
+        template=[("QL", rows), ("KL", k.shape[2])],
+        grid=(((rows + tile - 1) // tile) * threads, 16, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(1, rows, 4096)],
+        output_dtypes=[q.dtype],
+    )[0]

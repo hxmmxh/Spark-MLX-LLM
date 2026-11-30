@@ -21,9 +21,11 @@ from mlx_lm.models.base import (
 from mlx_lm.models.cache import ArraysCache, KVCache, RotatingKVCache
 
 from ._qsa import QSAIndexer
+from .kv_cache import _UnquantizedRotatingKVCache
 from .mrope import MultimodalRoPE, build_mrope_positions
-from .ops import _swa_prefill
+from .ops import _attention_gate, _out_mlp, _swa_decode, _swa_prefill
 from .ops._ffn_gate_up import _PACKED_FFN_ROWS, _packed_ffn, _packed_w4_gate_up
+from .ops._residual_rms import add_rms
 from .ops.sdpa import SDPAConfig, dispatch_sdpa
 from .spark3_vision import VisionArgs, VisionTransformer
 
@@ -58,13 +60,17 @@ class ModelArgs(BaseModelArgs):
     image_token_id: int | None = None
     image_token: str | None = None
     swa_prefill_kv_skip: bool = True
+    swa_decode_gate: bool = True
     fused_quantized_sdpa: bool = True
+    fused_quantized_sdpa_prefill: bool | None = None
     qsa_block_attention: bool = False
     indexer_n_heads: int | None = None
     indexer_kv_heads: int | None = None
     indexer_head_dim: int | None = None
     indexer_budget: int | None = None
     indexer_compress_ratio: int | None = None
+    tuned_out_mlp: bool = False
+    out_mlp_layout: Literal["dual", "shared"] = "dual"
 
     @classmethod
     def from_dict(cls, params):
@@ -93,7 +99,14 @@ class ModelArgs(BaseModelArgs):
         return super().from_dict(fields)
 
     def __post_init__(self):
-        SDPAConfig.validate_values(vars(self))
+        sdpa_values = vars(self).copy()
+        if self.fused_quantized_sdpa_prefill is None:
+            sdpa_values.pop("fused_quantized_sdpa_prefill")
+        SDPAConfig.validate_values(sdpa_values)
+        if self.out_mlp_layout not in ("dual", "shared"):
+            raise ValueError("out_mlp_layout must be 'dual' or 'shared'")
+        if type(self.tuned_out_mlp) is not bool:
+            raise ValueError("tuned_out_mlp must be a boolean")
         if type(self.qsa_block_attention) is not bool:
             raise ValueError("qsa_block_attention must be a boolean")
         if self.model_type != "spark3":
@@ -430,19 +443,33 @@ def _quantized_linear(x, weight, scales, biases, group_size, bits):
 
 
 @mx.compile
-def _fused_attention_output(x, output, gate_weight, out_params):
+def _fused_attention_output(x, output, gate_weight, out_params, tuned=False):
     output = mx.contiguous(output.transpose(0, 2, 1, 3))
     gates = mx.sigmoid((x @ gate_weight.T).astype(mx.float32)).astype(output.dtype)
     output = output * gates[..., None]
-    return _quantized_linear(output.reshape(x.shape[0], x.shape[1], -1), *out_params)
+    flattened = output.reshape(x.shape[0], x.shape[1], -1)
+    if tuned:
+        return _out_mlp.project(flattened, out_params)
+    return _quantized_linear(flattened, *out_params)
 
 
 @mx.compile
 def _fused_ffn(
     x, attention_output, norm_weight, gate_params, up_params, down_params, eps
 ):
-    residual = x + attention_output
-    normalized = mx.fast.rms_norm(residual, norm_weight, eps)
+    if (
+        up_params is None
+        and x.shape == attention_output.shape == (1, 1, 2560)
+        and x.dtype == attention_output.dtype == norm_weight.dtype == mx.bfloat16
+        and norm_weight.shape == (2560,)
+        and eps == 1e-6
+    ):
+        residual, normalized = add_rms(
+            x, attention_output, norm_weight, native_rounding=True
+        )
+    else:
+        residual = x + attention_output
+        normalized = mx.fast.rms_norm(residual, norm_weight, eps)
     if up_params is None:
         return _packed_ffn(normalized, residual, gate_params, down_params)
     gate = _quantized_linear(normalized, *gate_params)
@@ -498,13 +525,20 @@ class Attention(nn.Module):
         self.n_kv_heads = args.num_key_value_heads
         self.head_dim = args.head_dim
         self.scale = self.head_dim**-0.5
-        self.sdpa_config = SDPAConfig(fused_quantized_sdpa=args.fused_quantized_sdpa)
+        fused_prefill = args.fused_quantized_sdpa_prefill
+        if fused_prefill is None:
+            fused_prefill = self.head_dim == 256 and self.n_heads // self.n_kv_heads in (16, 32)
+        self.sdpa_config = SDPAConfig(
+            fused_quantized_sdpa=args.fused_quantized_sdpa,
+            fused_quantized_sdpa_prefill=fused_prefill,
+        )
         self.q_size = self.n_heads * self.head_dim
         self.kv_size = self.n_kv_heads * self.head_dim
         layer_type = args.layer_types[layer_idx]
         self.is_sliding = layer_type == "sliding_attention"
         self.window_size = args.sliding_window if self.is_sliding else None
         self.swa_prefill_kv_skip = args.swa_prefill_kv_skip
+        self.swa_decode_gate = args.swa_decode_gate
         self.is_ced_consumer = args.is_ced_consumer(layer_idx)
         self.headwise_attn_output_gate = args.headwise_attn_output_gate
 
@@ -549,6 +583,7 @@ class Attention(nn.Module):
         positions: mx.array | None = None,
         *,
         index_cache: ArraysCache | None = None,
+        out_mlp_weights=None,
     ) -> tuple[mx.array, _KVState]:
         batch, length, _ = x.shape
         if hasattr(self, "q_proj"):
@@ -601,6 +636,23 @@ class Attention(nn.Module):
             state = _KVState(keys, values, offset, mask, cache, index_keys)
 
         queries = self._apply_rope(queries, state.offset, positions)
+        if (
+            self.swa_decode_gate
+            and not self.training
+            and self.window_size == 512
+            and state.mask is None
+            and self.headwise_attn_output_gate
+            and type(self.g_proj) is nn.Linear
+            and self.g_proj.weight.dtype == mx.bfloat16
+            and _swa_decode.supports(queries, state.keys, state.values)
+        ):
+            gated = _swa_decode.gated_decode(
+                queries, state.keys, state.values, self.g_proj(x)
+            )
+            if out_mlp_weights is not None:
+                return _out_mlp.project(gated, out_mlp_weights), state
+            return self.out_proj(gated), state
+
         output = None
         if self.indexer is not None:
             if state.index_keys is None:
@@ -615,10 +667,16 @@ class Attention(nn.Module):
                     state.offset, self.scale,
                 )
         else:
+            if out_mlp_weights is not None:
+                projected = _attention_gate.project(self, x, queries, state, out_mlp_weights)
+                if projected is not None:
+                    return projected, state
             output = self._try_swa_prefill(queries, state)
         if output is None:
             output = self._native_sdpa(queries, state)
-        if self.headwise_attn_output_gate:
+        if out_mlp_weights is not None:
+            output = _fused_attention_output(x, output, self.g_proj.weight, out_mlp_weights, True)
+        elif self.headwise_attn_output_gate:
             output = self._attention_output(x, output)
         else:
             output = self.out_proj(
@@ -646,11 +704,27 @@ class Attention(nn.Module):
             mask=state.mask,
         )
 
+    def _canonical_swa_mask(self, state):
+        # Owner-generated masks on these chronological caches only contain the
+        # causal and 512-token window bounds implemented by the Metal kernel.
+        cache = state.cache
+        if type(cache) is _TailPrefillSWACache:
+            cache = cache.cache
+        return (
+            self.swa_prefill_kv_skip and self.window_size == 512 and not self.is_ced_consumer
+            and (cache is None or (
+                type(cache) in (RotatingKVCache, _UnquantizedRotatingKVCache)
+                and cache.keep == 0 and cache.max_size == 512
+            ))
+            and isinstance(state.mask, mx.array) and state.mask.dtype == mx.bool_
+        )
+
     def _try_swa_prefill(self, queries, state):
         if (
             self.swa_prefill_kv_skip and self.window_size == 512 and not self.is_ced_consumer
             and (state.cache is None or (
-                type(state.cache) is RotatingKVCache and state.cache.keep == 0
+                type(state.cache) in (RotatingKVCache, _UnquantizedRotatingKVCache)
+                and state.cache.keep == 0
             ))
             and isinstance(state.mask, mx.array) and state.mask.dtype == mx.bool_
         ):
@@ -678,6 +752,8 @@ class TransformerBlock(nn.Module):
     def __init__(self, args: ModelArgs, layer_idx: int):
         super().__init__()
         self.self_attn = Attention(args, layer_idx)
+        self.tuned_out_mlp = args.tuned_out_mlp
+        self.out_mlp_layout = args.out_mlp_layout
         self.mlp = MLP(args)
         self.input_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(
@@ -719,13 +795,20 @@ class TransformerBlock(nn.Module):
         return residual + self.mlp(self.post_attention_layernorm(residual))
 
     def __call__(self, x, cache=None, shared_kv=None, positions=None, *, index_cache=None):
+        weights = None
+        if self.tuned_out_mlp and type(self.self_attn) is Attention and type(self.mlp) is MLP:
+            weights = _out_mlp.prepare(self, x)
         attention_output, state = self.self_attn(
             self.input_layernorm(x),
             cache=cache,
             shared_kv=shared_kv,
             positions=positions,
             index_cache=index_cache,
+            **({"out_mlp_weights": weights[0]} if weights is not None else {}),
         )
+        if weights is not None:
+            return _out_mlp.ffn(x, attention_output, self.post_attention_layernorm.weight,
+                                weights[1], weights[2]), state
         return self._ffn(x, attention_output), state
 
 
@@ -931,6 +1014,9 @@ class Model(nn.Module):
 
     def load_weights(self, file_or_weights, strict=True):
         for layer in self.layers:
+            for name in ("_out_mlp_cache", "_out_mlp_prefill_cache"):
+                if hasattr(layer, name):
+                    object.__delattr__(layer, name)
             if hasattr(layer.mlp, "_packed_gate_up"):
                 object.__delattr__(layer.mlp, "_packed_gate_up")
         super().load_weights(file_or_weights, strict=strict)

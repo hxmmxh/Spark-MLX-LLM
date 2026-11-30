@@ -18,6 +18,7 @@ from mlx_lm.utils import quantize_model
 
 from spark_mlx_llm import spark3
 from spark_mlx_llm.dspark.cache import cache_arrays
+from spark_mlx_llm.kv_cache import make_prompt_cache
 from spark_mlx_llm.spark3 import Model, ModelArgs
 
 
@@ -236,6 +237,7 @@ def test_sanitize_accepts_old_consumer_kv_but_keeps_owner_weights_strict():
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
+        ({"out_mlp_layout": "unknown"}, "out_mlp_layout"),
         ({"q_lora_rank": None}, "q_lora_rank"),
         ({"q_lora_rank": True}, "q_lora_rank"),
         ({"q_lora_rank": 0}, "q_lora_rank"),
@@ -253,6 +255,28 @@ def test_sanitize_accepts_old_consumer_kv_but_keeps_owner_weights_strict():
 def test_invalid_or_unsupported_config_rejected(overrides, message):
     with pytest.raises(ValueError, match=message):
         make_args(**overrides)
+
+
+@pytest.mark.skipif(not spark3._out_mlp._supported(), reason="Requires the M5 Pro W4 kernel")
+@pytest.mark.parametrize("m", [4, 8])
+def test_shared_w4_reads_each_row_and_group(m):
+    n, k = 2560, 2560
+    rng = np.random.default_rng(271)
+    codes = mx.array(rng.integers(0, 2**32, (n, k // 8), dtype=np.uint32))
+    groups = np.arange(k // 32)
+    pair = (np.arange(n)[:, None] + groups) % 4
+    scales = mx.array((pair + 1) / 4, dtype=mx.bfloat16)
+    biases = mx.array(-pair - 3, dtype=mx.bfloat16)
+    values = np.zeros((m, k), dtype=np.float32)
+    for row in range(m):
+        positions = 32 * groups + (3 * groups + row) % 32
+        values[row, positions] = np.where((groups + row) % 3, 1, -1)
+    x = mx.array(values, dtype=mx.bfloat16).reshape(2, m // 2, k)
+    residual = mx.ones((2, m // 2, n), mx.bfloat16)
+    weights = spark3._out_mlp._encode((codes, scales, biases))
+    expected = mx.quantized_matmul(x, codes, scales, biases, group_size=32, bits=4)
+    actual = spark3._out_mlp.project(x, weights, residual=residual)
+    assert mx.array_equal(actual, expected + residual).item()
 
 
 def test_tail_prefill_defaults_to_window_with_ced_consumers():
@@ -486,6 +510,8 @@ def test_swa_prefill_defaults_to_skip_with_a_chronological_window(monkeypatch):
     model.set_swa_prefill_kv_skip(True)
     assert swa._try_swa_prefill(q, state) is q
     assert swa._try_swa_prefill(q, state._replace(cache=None)) is q
+    mixed_cache = make_prompt_cache(model)[0]
+    assert swa._try_swa_prefill(q, state._replace(cache=mixed_cache)) is q
     assert swa._try_swa_prefill(q, state._replace(mask="causal")) is None
     assert swa._try_swa_prefill(q, state._replace(
         cache=RotatingKVCache(max_size=512, keep=1),
@@ -493,7 +519,7 @@ def test_swa_prefill_defaults_to_skip_with_a_chronological_window(monkeypatch):
     assert full._try_swa_prefill(q, state) is None
     model.set_swa_prefill_kv_skip(False)
     assert swa._try_swa_prefill(q, state) is None
-    assert len(calls) == 3
+    assert len(calls) == 4
 
 
 def test_w4_gate_up_packs_small_ffn_rows_and_refreshes_weights(device, monkeypatch):
@@ -538,8 +564,92 @@ def test_w4_gate_up_packs_small_ffn_rows_and_refreshes_weights(device, monkeypat
     original = spark3._packed_w4_gate_up(mlp)
     assert spark3._packed_w4_gate_up(mlp) is original
     changed = gate.scales * 2
+    object.__setattr__(block, "_out_mlp_cache", (original, None, None))
+    object.__setattr__(block, "_out_mlp_prefill_cache", (original, ()))
     model.load_weights([("model.layers.0.mlp.gate_proj.scales", changed)], strict=False)
+    assert not hasattr(block, "_out_mlp_cache")
+    assert not hasattr(block, "_out_mlp_prefill_cache")
     assert not hasattr(mlp, "_packed_gate_up")
     rebuilt = spark3._packed_w4_gate_up(mlp)
     assert rebuilt is not original
     assert mx.array_equal(rebuilt[1][: changed.shape[0]], changed).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is unavailable")
+@pytest.mark.parametrize("stride", [1, 2])
+def test_m1_residual_rms_matches_native_bf16_rounding(stride):
+    shape = (1, 1, 2560)
+    keys = mx.random.split(mx.random.key(20261130), 3)
+    with mx.stream(mx.gpu):
+        x, attention = (
+            mx.random.normal((1, 1, 2560 * stride), key=key).astype(mx.bfloat16)[
+                ..., ::stride
+            ]
+            for key in keys[:2]
+        )
+        norm_weight = (0.75 + mx.random.uniform(shape=(2560,), key=keys[2])).astype(
+            mx.bfloat16
+        )
+        residual, normalized = spark3.add_rms(
+            x, attention, norm_weight, native_rounding=True
+        )
+        expected_residual = x + attention
+        expected_normalized = mx.fast.rms_norm(expected_residual, norm_weight, 1e-6)
+        assert residual.shape == normalized.shape == shape
+        assert mx.array_equal(residual, expected_residual).item()
+        assert mx.array_equal(normalized, expected_normalized).item()
+
+
+@pytest.mark.skipif(not spark3._out_mlp._supported(), reason="requires the tuned M5 Pro backend")
+def test_coefficient_table_preserves_bit_patterns():
+    rng = np.random.default_rng(413)
+    palette = rng.integers(0, 2**32, 4096, dtype=np.uint32)
+    palette[:4] = [0, 0x80008000, 0xffffffff, 0xffff0000]
+    keys = np.tile(palette, 8).reshape(256, 128)
+    rng.shuffle(keys, axis=0)
+    with mx.stream(mx.gpu):
+        scales = mx.array((keys & 0xffff).astype(np.uint16)).view(mx.bfloat16)
+        biases = mx.array((keys >> 16).astype(np.uint16)).view(mx.bfloat16)
+        _, indices, table = spark3._out_mlp._encode((None, scales, biases))
+        np.testing.assert_array_equal(np.asarray(table[indices]), keys)
+
+
+@pytest.mark.skipif(not spark3._out_mlp._supported(), reason="requires the tuned M5 Pro backend")
+def test_full_coefficient_table_falls_back():
+    with mx.stream(mx.gpu):
+        scales = mx.arange(32768, dtype=mx.uint16).view(mx.bfloat16)
+        biases = mx.zeros(scales.shape, dtype=mx.bfloat16)
+        assert spark3._out_mlp._encode((None, scales, biases)) is None
+
+@pytest.mark.skipif(not spark3._out_mlp._supported(), reason="requires the tuned M5 Pro backend")
+@pytest.mark.parametrize("m", [511, 2047])
+def test_prefill_fused_gate_tail_with_strided_input(m):
+    from spark_mlx_llm.ops import _out_mlp_prefill as prefill
+
+    with mx.stream(mx.gpu):
+        keys = mx.random.split(mx.random.key(512), 3)
+        x = mx.random.normal((1, m, 128), key=keys[0]).astype(mx.bfloat16)[..., ::2]
+        gate, up = (
+            mx.quantize(mx.random.normal((10240, 64), key=k).astype(mx.bfloat16),
+                        group_size=32, bits=4)
+            for k in keys[1:]
+        )
+        g, u = (mx.quantized_matmul(x, *w, group_size=32, bits=4) for w in (gate, up))
+        expected = spark3.nn.gelu(g) * u
+        combined = [mx.concatenate(parts) for parts in zip(gate, up)]
+        for weights in (prefill.pack(combined, True), tuple(combined)):
+            actual = prefill.project(x, weights, paired=True, residual=None)
+            assert actual.shape == (1, m, 10240)
+            assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+@pytest.mark.skipif(not spark3._out_mlp._supported(), reason="requires the tuned M5 Pro backend")
+def test_long_prefill_gelu_table_covers_bf16_inputs():
+    from spark_mlx_llm.ops import _out_mlp_prefill as prefill
+
+    with mx.stream(mx.gpu):
+        gate = mx.arange(65536, dtype=mx.uint32).astype(mx.uint16).view(mx.bfloat16)
+        expected = spark3.nn.gelu(gate)
+        actual = prefill.gelu_table(gate)
+        same_bits = actual.view(mx.uint16) == expected.view(mx.uint16)
+        assert mx.all(same_bits | (mx.isnan(actual) & mx.isnan(expected))).item()

@@ -112,12 +112,18 @@ def _supports_int8_shape(queries, keys, values, *, cache, mask):
         and isinstance(keys, (tuple, list))
         and isinstance(values, (tuple, list))
         and len(keys) == len(values) == 3
-        and keys[0].ndim == values[0].ndim == 4
-        and keys[0].shape[-1] == values[0].shape[-1] == 64
+        and keys[0].ndim == 4
+        and keys[0].shape == values[0].shape
+        and keys[0].dtype == values[0].dtype == mx.uint32
+        and keys[0].shape[0] == queries.shape[0]
+        and keys[0].shape[-1] == 64
         and keys[0].shape[1] > 0
         and queries.shape[1] % keys[0].shape[1] == 0
         and queries.dtype in (mx.float16, mx.bfloat16, mx.float32)
-        and all(x.dtype == queries.dtype for x in (*keys[1:], *values[1:]))
+        and all(
+            x.shape == (*keys[0].shape[:-1], 8) and x.dtype == queries.dtype
+            for x in (*keys[1:], *values[1:])
+        )
         and (mask is None or (isinstance(mask, str) and mask == "causal"))
         and mx.default_device() == mx.gpu
         and mx.metal.is_available()

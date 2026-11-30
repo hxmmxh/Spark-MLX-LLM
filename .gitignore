@@ -240,3 +240,5 @@ tests
 !/tests/test_qsa_score.py
 !/tests/test_qsa_topk.py
 !/tests/test_qsa_sdpa.py
+
+!/tests/test_attention_gate.py

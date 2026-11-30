@@ -1,83 +1,64 @@
-"""Metal TensorOps decode over affine INT8/G32 KV for GQA 16 and 32."""
+"""Metal TensorOps split-KV attention over affine INT8/G32 for GQA 16 and 32."""
 
 from functools import cache
 
 import mlx.core as mx
 
-from ._metal_mma import supports_m5_tensor_ops as available
+from ..kv_cache import rotate_hadamard
+from ._head_gate import kv_store_header
+from ._metal_mma import WIDE_MMA32, supports_m5_tensor_ops as available
+from ._wide_kv8_short_decode import _HADAMARD
 
-_HEADER = r"""
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-
-// The fragment layout follows MLX steel/gemm/nax.h (Apple Inc., MIT).
-// A 16x16 matrix fragment maps two groups of four elements to each lane.
-template <typename T> using Frag = metal::vec<T, 8>;
-
-template <typename T, bool Transpose>
-inline void wide_mma(
-    thread Frag<float>& c0, thread Frag<float>& c1, const thread Frag<T>& a,
-    const thread Frag<T>& b0, const thread Frag<T>& b1
-) {
-    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 32, 16, false, Transpose, true,
-        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-    auto left = op.template get_left_input_cooperative_tensor<T, T, float>();
-    auto right = op.template get_right_input_cooperative_tensor<T, T, float>();
-    auto dst = op.template get_destination_cooperative_tensor<
-        metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
-    #pragma unroll
-    for (uint i = 0; i < 8; ++i) {
-        left[i] = a[i];
-        right[i] = b0[i];
-        right[8 + i] = b1[i];
-        dst[i] = c0[i];
-        dst[8 + i] = c1[i];
-    }
-    op.run(left, right, dst);
-    #pragma unroll
-    for (uint i = 0; i < 8; ++i) {
-        c0[i] = dst[i];
-        c1[i] = dst[8 + i];
-    }
-}
-
+_HEADER = WIDE_MMA32 + r"""
+// Each affine group supplies two 16-wide fragments with the same metadata.
 template <typename T>
-inline Frag<T> load_kv(
+inline void load_kv_pair(
     const device uint* data, const device T* scales, const device T* biases,
-    uint token, uint dim, uint length, bool aligned
+    uint token, uint group, uint column, uint length, bool aligned,
+    thread Frag<T>& first, thread Frag<T>& second
 ) {
-    Frag<T> tile;
     #pragma unroll
     for (uint row = 0; row < 2; ++row) {
-        uint t = token + row * 8;
-        float4 val(0.0f);
+        const uint t = token + row * 8;
+        float4 low(0.0f), high(0.0f);
         if (aligned || t < length) {
-            uint p = data[t * 64 + dim / 4];
-            float s = float(scales[t * 8 + dim / 32]);
-            float b = float(biases[t * 8 + dim / 32]);
-            val = fma(float4(as_type<uchar4>(p)), float4(s), float4(b));
+            const uint index = t * 64 + group * 8 + column / 4;
+            const uint metadata = t * 8 + group;
+            const float scale = float(scales[metadata]), bias = float(biases[metadata]);
+            low = fma(float4(as_type<uchar4>(data[index])), float4(scale), float4(bias));
+            high = fma(float4(as_type<uchar4>(data[index + 4])), float4(scale), float4(bias));
         }
         #pragma unroll
-        for (uint j = 0; j < 4; ++j) tile[row * 4 + j] = T(val[j]);
+        for (uint j = 0; j < 4; ++j) {
+            first[row * 4 + j] = T(low[j]);
+            second[row * 4 + j] = T(high[j]);
+        }
     }
-    return tile;
 }
 """
 
-_DECODE = r"""
+_DECODE_SETUP = r"""
 constexpr uint TILE = 32;
 const uint lane = thread_index_in_simdgroup;
 const uint head_tile = threadgroup_position_in_grid.y;
 const uint split = threadgroup_position_in_grid.x;
 const uint kh = head_tile / (G / 16);
 const uint head0 = head_tile * 16;
-const uint N = keys_shape[2];
+const uint kv_length = keys_shape[2];
+#ifdef SPARK_KV8_MULTIQUERY
+const uint query = threadgroup_position_in_grid.z;
+const uint query_length = queries_shape[2];
+// Queries correspond to the last query_length positions in the effective cache.
+const uint N = CAUSAL ? kv_length - query_length + query + 1 : kv_length;
+#else
+constexpr uint query = 0, query_length = 1;
+const uint N = kv_length;
+#endif
 const uint fm = ((lane >> 2) & 4) | ((lane >> 1) & 3);
 const uint fn = (((lane >> 2) & 2) | (lane & 1)) * 4;
 
-const ulong kv_offset = ulong(kh) * N;
-const device T* Q = queries + ulong(head0) * 256;
+const ulong kv_offset = ulong(kh) * kv_length;
+const device T* Q = queries + (ulong(head0) * query_length + query) * 256;
 const device uint* K = keys + kv_offset * 64;
 const device uint* V = values + kv_offset * 64;
 const device T* ks = key_scales + kv_offset * 8;
@@ -91,7 +72,7 @@ auto q_frag = [&](uint d) {
     for (uint r = 0; r < 2; ++r)
         #pragma unroll
         for (uint c = 0; c < 4; ++c)
-            q[r * 4 + c] = Q[(fm + 8 * r) * 256 + d * 16 + fn + c];
+            q[r * 4 + c] = Q[(fm + 8 * r) * query_length * 256 + d * 16 + fn + c];
     return q;
 };
 Frag<float> acc[16];
@@ -101,29 +82,28 @@ for (uint d = 0; d < 16; ++d) {
 }
 float2 maxs_local(-MAXFLOAT), sums_local(0.0f);
 const uint tiles = (N + TILE - 1) / TILE;
-const uint common = tiles / SPLITS, remainder = tiles % SPLITS;
+constexpr uint partitions = SPLITS;
+const uint common = tiles / partitions, remainder = tiles % partitions;
 const uint begin = split * common + min(split, remainder);
 const uint count = common + uint(split < remainder);
 constexpr uint KFRAGS = TILE / 16;
 const float q_scale = scale * 1.4426950408889634f;
+"""
 
-// All 16 query heads in this tile share the same decoded K and V fragments.
-for (uint off = 0; off < count; ++off) {
-    const uint first = (begin + off) * TILE;
+_DECODE_TILE = r"""
     Frag<float> scores[KFRAGS];
     #pragma unroll
     for (uint t = 0; t < KFRAGS; ++t)
         scores[t] = Frag<float>(0.0f);
-    #pragma clang loop unroll_count(4)
-    for (uint d = 0; d < 16; ++d) {
-        Frag<T> q = q_frag(d);
-        #pragma unroll
-        for (uint t = 0; t < KFRAGS; t += 2) {
-            const uint token = first + t * 16 + fm, dim = d * 16 + fn;
-            auto k0 = load_kv(K, ks, kb, token, dim, N, ALIGNED);
-            auto k1 = load_kv(K, ks, kb, token + 16, dim, N, ALIGNED);
-            wide_mma<T, true>(scores[t], scores[t + 1], q, k0, k1);
-        }
+    #pragma clang loop unroll_count(2)
+    for (uint d = 0; d < 16; d += 2) {
+        Frag<T> q0 = q_frag(d), q1 = q_frag(d + 1);
+        const uint group = d / 2;
+        Frag<T> k00, k01, k10, k11;
+        const uint token = first + fm;
+        load_kv_pair(K, ks, kb, token, group, fn, N, FULL_TILE, k00, k10);
+        load_kv_pair(K, ks, kb, token + 16, group, fn, N, FULL_TILE, k01, k11);
+        wide_mma32<T, true>(scores[0], scores[1], q0, q1, k00, k01, k10, k11);
     }
 
     // Online softmax stays in FP32. Normalize across splits in the merge.
@@ -132,7 +112,7 @@ for (uint off = 0; off < count; ++off) {
     for (uint t = 0; t < KFRAGS; ++t) {
         #pragma unroll
         for (uint e = 0; e < 8; ++e) {
-            scores[t][e] = (ALIGNED || first + t * 16 + fn + e % 4 < N) ?
+            scores[t][e] = (FULL_TILE || first + t * 16 + fn + e % 4 < N) ?
                 scores[t][e] * q_scale : -MAXFLOAT;
             new_max[e / 4] = max(new_max[e / 4], scores[t][e]);
         }
@@ -169,20 +149,21 @@ for (uint off = 0; off < count; ++off) {
             acc[d][e] *= factor[e / 4];
             acc[d + 1][e] *= factor[e / 4];
         }
-        #pragma unroll
-        for (uint t = 0; t < KFRAGS; ++t) {
-            const uint token = first + t * 16 + fm, dim = d * 16 + fn;
-            auto v0 = load_kv(V, vs, vb, token, dim, N, ALIGNED);
-            auto v1 = load_kv(V, vs, vb, token, dim + 16, N, ALIGNED);
-            wide_mma<T, false>(acc[d], acc[d + 1], probability[t], v0, v1);
-        }
+        const uint group = d / 2;
+        Frag<T> v00, v01, v10, v11;
+        const uint token = first + fm;
+        load_kv_pair(V, vs, vb, token, group, fn, N, FULL_TILE, v00, v01);
+        load_kv_pair(V, vs, vb, token + 16, group, fn, N, FULL_TILE, v10, v11);
+        wide_mma32<T, false>(acc[d], acc[d + 1], probability[0], probability[1],
+                            v00, v01, v10, v11);
     }
-}
+"""
 
+_DECODE_STORE = r"""
 #pragma unroll
 for (uint r = 0; r < 2; ++r) {
     const uint head = head0 + fm + 8 * r;
-    const ulong out_row = ulong(head) * SPLITS + split;
+    const ulong out_row = (ulong(head) * query_length + query) * partitions + split;
     if (fn == 0) {
         sums[out_row] = sums_local[r];
         maxs[out_row] = maxs_local[r];
@@ -195,22 +176,64 @@ for (uint r = 0; r < 2; ++r) {
 }
 """
 
+_DECODE = (
+    _DECODE_SETUP
+    + r"""
+// All 16 query heads in this tile share the same decoded K and V fragments.
+for (uint off = 0; off < count; ++off) {
+    const uint first = (begin + off) * TILE;
+"""
+    + _DECODE_TILE.replace("FULL_TILE", "ALIGNED")
+    + "}\n"
+    + _DECODE_STORE
+)
+
+_DECODE_TAIL = (
+    _DECODE_SETUP
+    + r"""
+auto accumulate_tile = [&](uint first, auto full_tile) {
+    constexpr bool FULL_TILE = decltype(full_tile)::value;
+"""
+    + _DECODE_TILE
+    + r"""
+};
+const uint full_tiles = N / TILE;
+const uint end = begin + count;
+for (uint tile = begin; tile < min(end, full_tiles); ++tile) {
+    accumulate_tile(tile * TILE, metal::true_type{});
+}
+// A causal query can have fewer visible tiles than the launch has partitions.
+if (end > begin && end > full_tiles) {
+    accumulate_tile(full_tiles * TILE, metal::false_type{});
+}
+"""
+    + _DECODE_STORE
+)
+
 _MERGE = r"""
 const uint dim = thread_position_in_threadgroup.x;
-const uint head = threadgroup_position_in_grid.y;
+const uint query_row = threadgroup_position_in_grid.y;
+#ifdef SPARK_HEAD_GATE
+const uint out_row = (query_row % M) * 16 + query_row / M;
+const float gate = float(head_gate(gates[out_row]));
+#else
+const uint out_row = query_row;
+#endif
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
-const ulong row = ulong(head) * SPLITS;
+constexpr uint split_count = SPLITS;
+const ulong row = ulong(query_row) * split_count;
 threadgroup float warp_max[8], warp_sum[8], weights[SPLITS];
-const float m = dim < SPLITS ? maxs[row + dim] : -MAXFLOAT;
+threadgroup T unpacked[INVERSE ? 256 : 1];
+const float m = dim < split_count ? maxs[row + dim] : -MAXFLOAT;
 const float group_max = simd_max(m);
 if (lane == 0) warp_max[sg] = group_max;
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
 const float global_max = simd_max(lane < 8 ? warp_max[lane] : -MAXFLOAT);
-// Compute one weight per split for the whole head.
+// Compute one weight per split for the current query row.
 float weighted_sum = 0.0f;
-if (dim < SPLITS) {
+if (dim < split_count) {
     const float w = fast::exp2(m - global_max);
     weights[dim] = w;
     weighted_sum = w * sums[row + dim];
@@ -223,15 +246,30 @@ const float denominator = simd_sum(lane < 8 ? warp_sum[lane] : 0.0f);
 const device float* src = partials + row * 256 + dim;
 float acc = 0.0f;
 #pragma clang loop unroll_count(4)
-for (uint s = 0; s < SPLITS; ++s) acc = fma(weights[s], src[s * 256], acc);
-out[head * 256 + dim] = T(acc / denominator);
+for (uint s = 0; s < split_count; ++s) acc = fma(weights[s], src[s * 256], acc);
+if constexpr (INVERSE) {
+    unpacked[dim] = T(acc / denominator);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const auto* src = reinterpret_cast<const threadgroup metal::vec<T, 4>*>(unpacked);
+        float4 a = float4(src[lane]), b = float4(src[lane + 32]);
+        hadamard256(a, b, lane);
+        auto* dst = reinterpret_cast<device metal::vec<T, 4>*>(out + out_row * 256);
+        dst[lane] = STORE_FOUR(a);
+        dst[lane + 32] = STORE_FOUR(b);
+    }
+} else {
+    out[out_row * 256 + dim] = STORE_ONE(acc / denominator);
+}
 """
 
 
 @cache
-def _kernels():
+def _kernels(multiquery=False, gated=False):
+    decode_name = "spark_kv8_wide_gqa_multiquery" if multiquery else "spark_kv8_wide_gqa_decode"
+    header = _HEADER + ("\n#define SPARK_KV8_MULTIQUERY\n" if multiquery else "")
     decode = mx.fast.metal_kernel(
-        name="spark_kv8_wide_gqa_decode",
+        name=decode_name,
         input_names=[
             "queries",
             "keys",
@@ -243,48 +281,58 @@ def _kernels():
             "scale",
         ],
         output_names=["partials", "sums", "maxs"],
-        header=_HEADER,
-        source=_DECODE,
+        header=header,
+        source=_DECODE_TAIL if multiquery else _DECODE,
         ensure_row_contiguous=True,
         compile_options={"math_mode": "fast"},
     )
     merge = mx.fast.metal_kernel(
-        name="spark_kv8_wide_gqa_merge",
-        input_names=["partials", "sums", "maxs"],
+        name="spark_kv8_wide_gqa_merge" + ("_gated" if gated else ""),
+        input_names=["partials", "sums", "maxs"] + (["gates"] if gated else []),
         output_names=["out"],
         source=_MERGE,
+        header=_HADAMARD + kv_store_header(gated),
         compile_options={"math_mode": "fast"},
     )
     return decode, merge
 
 
-def _decode_attention(queries, keys, values, scale, splits):
-    batch, heads, _, dim = queries.shape
+def _decode_attention(
+    queries, keys, values, scale, splits, *, inverse=False, causal=False, gate_logits=None,
+):
+    batch, heads, query_length, dim = queries.shape
     kv_heads, length = keys[0].shape[1:3]
-    decode, merge = _kernels()
+    rows = batch * heads * query_length
+    multiquery = query_length > 1
+    gated = gate_logits is not None
+    decode, merge = _kernels(multiquery, gated)
+    decode_template = [
+        ("T", queries.dtype),
+        ("G", heads // kv_heads),
+        ("SPLITS", splits),
+        ("ALIGNED", length % 32 == 0),
+    ]
+    if multiquery:
+        decode_template.append(("CAUSAL", causal))
     partials = decode(
-        inputs=[queries, *keys, *values, mx.array(scale, mx.float32)],
-        template=[
-            ("T", queries.dtype),
-            ("G", heads // kv_heads),
-            ("SPLITS", splits),
-            ("ALIGNED", length % 32 == 0),
-        ],
-        grid=(splits * 32, batch * heads // 16, 1),
+        inputs=[queries, *keys, *values, scale],
+        template=decode_template,
+        grid=(splits * 32, batch * heads // 16, query_length),
         threadgroup=(32, 1, 1),
         output_shapes=[
-            (batch * heads, splits, dim),
-            (batch * heads, splits),
-            (batch * heads, splits),
+            (rows, splits, dim),
+            (rows, splits),
+            (rows, splits),
         ],
         output_dtypes=[mx.float32] * 3,
     )
+    merge_template = [("T", queries.dtype), ("SPLITS", splits), ("INVERSE", inverse)]
     return merge(
-        inputs=partials,
-        template=[("T", queries.dtype), ("SPLITS", splits)],
-        grid=(dim, batch * heads, 1),
+        inputs=[*partials, gate_logits] if gated else partials,
+        template=merge_template + ([("M", query_length)] if gated else []),
+        grid=(dim, rows, 1),
         threadgroup=(dim, 1, 1),
-        output_shapes=[queries.shape],
+        output_shapes=[(batch, query_length, heads * dim) if gated else queries.shape],
         output_dtypes=[queries.dtype],
     )[0]
 
@@ -296,3 +344,34 @@ def decode(queries, keys, values, scale):
     # have different partial-output costs on M5.
     splits = min((length + 31) // 32, 192 if gqa == 16 else 160)
     return _decode_attention(queries, keys, values, scale, splits)
+
+
+def multiquery_attention(queries, keys, values, scale, *, causal, hadamard=False, gate_logits=None):
+    """Split the visible KV history of each position and group of 16 query heads."""
+    batch, heads, query_length, _ = queries.shape
+    kv_heads, length = keys[0].shape[1:3]
+    tiles = (length + 31) // 32
+    query_groups = batch * (heads // 16) * query_length
+    split_target = max(1, 256 // query_groups)
+    if (
+        batch == kv_heads == 1 and heads == 16
+        and queries.dtype == mx.bfloat16 and length >= 4096
+    ):
+        # The fixed threadgroup budget leaves long splits for short-M GQA16.
+        # These counts balance the scan length against the FP32 merge workspace.
+        if query_length == 2:
+            if length >= 8192:
+                split_target = 160
+            elif length <= 4608:
+                split_target = 80
+        elif 3 <= query_length <= 4:
+            split_target = 80
+        elif 5 <= query_length <= 8 and length >= 12288:
+            split_target = 64 if query_length == 5 else 80
+    splits = min(tiles, split_target)
+    if hadamard:
+        queries = rotate_hadamard(queries)
+    return _decode_attention(
+        queries, keys, values, scale, splits, inverse=hadamard,
+        causal=causal, gate_logits=gate_logits,
+    )
