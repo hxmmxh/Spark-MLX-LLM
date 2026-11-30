@@ -235,3 +235,6 @@ tests
 
 # Keep the Hadamard KV regression tests reviewable.
 !/tests/test_kv_cache.py
+
+# QSA block-selection regression coverage.
+!/tests/test_qsa_topk.py
