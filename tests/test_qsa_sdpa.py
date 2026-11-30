@@ -6,7 +6,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from spark_mlx_llm.ops import _qsa_sdpa
+from spark_mlx_llm.ops import _qsa_score, _qsa_sdpa
 from spark_mlx_llm.spark3 import Model, ModelArgs
 
 pytestmark = pytest.mark.skipif(
@@ -86,10 +86,16 @@ def test_fused_cached_model_and_dense_to_sparse_transition():
 
     with patch.object(_qsa_sdpa, "supports", return_value=False):
         reference = run()
-    with patch.object(
-        _qsa_sdpa, "block_attention", wraps=_qsa_sdpa.block_attention
-    ) as fused:
+    with (
+        patch.object(
+            _qsa_score, "score_blocks", wraps=_qsa_score.score_blocks
+        ) as scores,
+        patch.object(
+            _qsa_sdpa, "block_attention", wraps=_qsa_sdpa.block_attention
+        ) as fused,
+    ):
         result = run()
+        assert [c.args[0].shape[1] for c in scores.call_args_list] == [4, 8, 1]
         assert [c.args[0].shape[2] for c in fused.call_args_list] == [4, 8, 1]
     np.testing.assert_allclose(result, reference, atol=0.025, rtol=0.025)
     # BF16 rounding can break an exact tie. Every returned winner must be

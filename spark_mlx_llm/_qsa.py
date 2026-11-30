@@ -4,7 +4,7 @@ import mlx.core as mx
 from mlx import nn
 
 from .mrope import MultimodalRoPE
-from .ops import _qsa_sdpa
+from .ops import _qsa_score, _qsa_sdpa
 from .ops._qsa_topk import select_blocks
 
 
@@ -148,6 +148,7 @@ class QSAIndexer(nn.Module):
                 positions,
                 self.ratio,
                 self.block_budget,
+                score_fn=_qsa_score.score_blocks,
             )
             outputs.append(
                 _qsa_sdpa.block_attention(
@@ -163,20 +164,27 @@ class QSAIndexer(nn.Module):
         return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=2)
 
 
-def _score_blocks(queries, keys, positions, ratio, block_budget):
+def _native_scores(queries, keys):
     batch, length, heads, dim = queries.shape
+    products = queries.astype(mx.float32).reshape(batch, length * heads, dim)
+    products = products @ keys.astype(mx.float32).transpose(0, 2, 1)
+    scores = mx.maximum(products.reshape(batch, length, heads, keys.shape[1]), 0).sum(
+        axis=2
+    )
+    return scores * dim**-0.5
+
+
+def _score_blocks(
+    queries, keys, positions, ratio, block_budget, *, score_fn=_native_scores
+):
+    batch, length = queries.shape[:2]
     blocks = keys.shape[1]
     complete = (positions + 1) // ratio
     if blocks <= block_budget:
         # All complete blocks fit. Their scores cannot change which rows are read.
         selected = mx.broadcast_to(mx.arange(blocks), (batch, length, blocks))
     else:
-        products = queries.astype(mx.float32).reshape(batch, length * heads, dim)
-        products = products @ keys.astype(mx.float32).transpose(0, 2, 1)
-        scores = mx.maximum(products.reshape(batch, length, heads, blocks), 0).sum(
-            axis=2
-        )
-        scores = scores * dim**-0.5
+        scores = score_fn(queries, keys)
         selected = select_blocks(scores, complete, block_budget)
     return selected, complete
 
