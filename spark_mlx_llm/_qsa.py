@@ -4,7 +4,7 @@ import mlx.core as mx
 from mlx import nn
 
 from .mrope import MultimodalRoPE
-from .ops import _qsa_score, _qsa_sdpa
+from .ops import _qsa_query, _qsa_score, _qsa_sdpa
 from .ops._qsa_topk import select_blocks
 
 
@@ -27,6 +27,12 @@ class QSAIndexer(nn.Module):
         # A CED consumer reads only the Q rows of its own fused checkpoint weight.
         if projected is None:
             projected = x @ self.index_qk_proj.weight[: self.q_size].T
+        if not self.training and (self.n_heads, self.head_dim) == (4, 128):
+            fused = _qsa_query.normalize_and_rotate(
+                projected, self.q_layernorm, rope, offset, positions
+            )
+            if fused is not None:
+                return fused
         queries = self.q_layernorm(
             projected.reshape(*x.shape[:2], self.n_heads, self.head_dim)
         ).transpose(0, 2, 1, 3)
