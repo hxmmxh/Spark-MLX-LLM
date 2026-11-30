@@ -1,9 +1,10 @@
 """Metal TensorOps decode over affine INT8/G32 KV for GQA 16 and 32."""
 
 from functools import cache
-from platform import mac_ver
 
 import mlx.core as mx
+
+from ._metal_mma import supports_m5_tensor_ops as available
 
 _HEADER = r"""
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -225,23 +226,6 @@ float acc = 0.0f;
 for (uint s = 0; s < SPLITS; ++s) acc = fma(weights[s], src[s * 256], acc);
 out[head * 256 + dim] = T(acc / denominator);
 """
-
-
-@cache
-def available():
-    """TensorOps launch policy tuned for the Apple M5 GPU family."""
-    if not mx.metal.is_available():
-        return False
-    try:
-        release = tuple(map(int, mac_ver()[0].split(".")[:2]))
-        mlx_version = tuple(map(int, mx.__version__.split(".")[:3]))
-    except ValueError:
-        return False
-    return (
-        release >= (26, 2)
-        and mlx_version >= (0, 32, 4)
-        and mx.device_info(mx.gpu).get("architecture", "").startswith("applegpu_g17")
-    )
 
 
 @cache

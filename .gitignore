@@ -239,3 +239,4 @@ tests
 # QSA block-selection regression coverage.
 !/tests/test_qsa_score.py
 !/tests/test_qsa_topk.py
+!/tests/test_qsa_sdpa.py

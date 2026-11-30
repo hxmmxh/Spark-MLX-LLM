@@ -1,4 +1,4 @@
-"""Spark X3 SWA/FULL inference, matching the Spark3 vLLM plugin checkpoint.
+"""Spark X3 SWA, FULL and QSA inference.
 
 CED consumers have their own queries and reuse the producer's post-RoPE KV.
 Only cache owners appear in make_cache(), in ascending layer order, so native
@@ -20,6 +20,7 @@ from mlx_lm.models.base import (
 )
 from mlx_lm.models.cache import ArraysCache, KVCache, RotatingKVCache
 
+from ._qsa import QSAIndexer
 from .mrope import MultimodalRoPE, build_mrope_positions
 from .ops import _swa_prefill
 from .ops._ffn_gate_up import _PACKED_FFN_ROWS, _packed_ffn, _packed_w4_gate_up
@@ -52,35 +53,49 @@ class ModelArgs(BaseModelArgs):
     mlp_bias: bool = False
     quantization_config: dict[str, Any] | None = None
     ced_prefill_keep_tokens: int | Literal["auto"] | None = "auto"
-    apply_q_lora: bool = True
+    apply_q_lora: bool | None = True
     vision_config: dict | VisionArgs | None = None
     image_token_id: int | None = None
     image_token: str | None = None
     swa_prefill_kv_skip: bool = True
     fused_quantized_sdpa: bool = True
+    qsa_block_attention: bool = False
+    indexer_n_heads: int | None = None
+    indexer_kv_heads: int | None = None
+    indexer_head_dim: int | None = None
+    indexer_budget: int | None = None
+    indexer_compress_ratio: int | None = None
 
     @classmethod
     def from_dict(cls, params):
         # HF multimodal exports nest text fields; explicit root fields win.
         fields = dict(params.get("text_config") or {})
         fields.update({k: v for k, v in params.items() if k != "text_config"})
-        if any(
-            fields.get(k) is not None
-            for k in (
-                "indexer_n_heads",
-                "indexer_kv_heads",
-                "indexer_head_dim",
-                "indexer_budget",
-                "indexer_compress_ratio",
-            )
-        ):
-            raise ValueError("Spark3 QSA is not supported")
         if fields.get("rope_parameters") is None and fields.get("rope_scaling"):
             fields["rope_parameters"] = fields["rope_scaling"]
+        if fields.get("indexer_n_heads") is not None:
+            fields.setdefault("apply_q_lora", None)
+            rope = fields.get("rope_parameters")
+            defaults = {
+                key: fields[key]
+                for key in ("rope_theta", "partial_rotary_factor")
+                if fields.get(key) is not None
+            }
+            if rope is not None and defaults:
+                if any(
+                    kind in rope
+                    for kind in ("sliding_attention", "full_attention", "qwen_sparse_attention")
+                ):
+                    rope = {kind: defaults | values for kind, values in rope.items()}
+                else:
+                    rope = defaults | rope
+                fields["rope_parameters"] = rope
         return super().from_dict(fields)
 
     def __post_init__(self):
         SDPAConfig.validate_values(vars(self))
+        if type(self.qsa_block_attention) is not bool:
+            raise ValueError("qsa_block_attention must be a boolean")
         if self.model_type != "spark3":
             raise ValueError(f"Expected model_type 'spark3', got {self.model_type!r}")
         for name in (
@@ -92,11 +107,12 @@ class ModelArgs(BaseModelArgs):
             "head_dim",
             "vocab_size",
             "sliding_window",
-            "q_lora_rank",
         ):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
+        if self.apply_q_lora is True and (type(self.q_lora_rank) is not int or self.q_lora_rank <= 0):
+            raise ValueError("q_lora_rank must be a positive integer")
         if self.num_attention_heads % self.num_key_value_heads:
             raise ValueError(
                 "num_attention_heads must be divisible by num_key_value_heads"
@@ -108,13 +124,32 @@ class ModelArgs(BaseModelArgs):
             ]
         if len(self.layer_types) != self.num_hidden_layers:
             raise ValueError("layer_types length must match num_hidden_layers")
+        indexer_params = {
+            name: getattr(self, name)
+            for name in ("indexer_n_heads", "indexer_kv_heads", "indexer_head_dim",
+                         "indexer_budget", "indexer_compress_ratio")
+        }
+        if "qwen_sparse_attention" in self.layer_types and all(
+            value is None for value in indexer_params.values()
+        ):
+            raise ValueError("Unsupported Spark3 layer type qwen_sparse_attention without indexer parameters")
+        if "qwen_sparse_attention" in self.layer_types or any(
+            value is not None for value in indexer_params.values()
+        ):
+            for name, value in indexer_params.items():
+                if type(value) is not int or value <= 0:
+                    raise ValueError(f"Spark3 QSA requires a positive integer {name}")
+            self.layer_types = [
+                "full_attention" if kind == "qwen_sparse_attention" else kind
+                for kind in self.layer_types
+            ]
         unsupported = set(self.layer_types) - {"sliding_attention", "full_attention"}
         if unsupported:
             raise ValueError(f"Unsupported Spark3 layer types: {sorted(unsupported)}")
         if self.rope_parameters is None:
             self.rope_parameters = {
                 "full_attention": {
-                    "rope_theta": 5_000_000,
+                    "rope_theta": 10_000 if self.qsa_enabled else 5_000_000,
                     "partial_rotary_factor": 0.25,
                 },
                 "sliding_attention": {
@@ -123,6 +158,10 @@ class ModelArgs(BaseModelArgs):
                 },
             }
         self.rope_parameters = deepcopy(self.rope_parameters)
+        if "qwen_sparse_attention" in self.rope_parameters:
+            sparse = self.rope_parameters.pop("qwen_sparse_attention")
+            if self.rope_parameters.setdefault("full_attention", sparse) != sparse:
+                raise ValueError("QSA and FULL RoPE parameters must match")
         if not any(
             k in self.rope_parameters for k in ("full_attention", "sliding_attention")
         ):
@@ -161,6 +200,14 @@ class ModelArgs(BaseModelArgs):
                     )
             elif rope_type == "mrope" or params.get("mrope_interleaved", False):
                 raise ValueError("mRoPE requires mrope_section")
+        if self.qsa_enabled:
+            if self.indexer_kv_heads != 1:
+                raise ValueError("Spark3 QSA requires indexer_kv_heads=1")
+            if self.indexer_compress_ratio < 2 or self.indexer_budget % self.indexer_compress_ratio:
+                raise ValueError("Spark3 QSA requires a compression ratio >= 2 that divides indexer_budget")
+            factor = self.rope_parameters["full_attention"].get("partial_rotary_factor", 1.0)
+            if int(self.head_dim * factor) > self.indexer_head_dim:
+                raise ValueError("Spark3 QSA rotary dimensions exceed indexer_head_dim")
         if isinstance(self.kv_source_layer_ids, list):
             if len(self.kv_source_layer_ids) != 1:
                 raise ValueError("kv_source_layer_ids requires exactly one producer")
@@ -179,7 +226,9 @@ class ModelArgs(BaseModelArgs):
             raise ValueError("Spark3 requires GELU MLP and sigmoid attention gates")
         if self.attention_bias or self.mlp_bias:
             raise ValueError("Spark3 checkpoint projections must be bias-free")
-        if self.apply_q_lora is not True:
+        if self.apply_q_lora is not None and type(self.apply_q_lora) is not bool:
+            raise ValueError("apply_q_lora must be a boolean or None")
+        if not self.qsa_enabled and self.apply_q_lora is not True:
             raise ValueError("Spark3 MLX requires apply_q_lora=true")
         if self.vision_config is not None:
             if isinstance(self.vision_config, dict):
@@ -212,6 +261,10 @@ class ModelArgs(BaseModelArgs):
             and layer_idx > self.kv_source_layer_ids
             and self.layer_types[layer_idx] == "full_attention"
         )
+
+    @property
+    def qsa_enabled(self) -> bool:
+        return self.indexer_n_heads is not None and "full_attention" in self.layer_types
 
     @property
     def uses_mrope(self):
@@ -403,6 +456,7 @@ class _KVState(NamedTuple):
     offset: Any
     mask: Any
     cache: Any
+    index_keys: mx.array | None = None
 
 
 class _TailPrefillSWACache:
@@ -454,9 +508,12 @@ class Attention(nn.Module):
         self.is_ced_consumer = args.is_ced_consumer(layer_idx)
         self.headwise_attn_output_gate = args.headwise_attn_output_gate
 
-        self.q_down_proj = nn.Linear(args.hidden_size, args.q_lora_rank, bias=False)
-        self.q_down_layernorm = nn.RMSNorm(args.q_lora_rank, eps=args.rms_norm_eps)
-        self.q_up_proj = nn.Linear(args.q_lora_rank, self.q_size, bias=False)
+        if args.apply_q_lora:
+            self.q_down_proj = nn.Linear(args.hidden_size, args.q_lora_rank, bias=False)
+            self.q_down_layernorm = nn.RMSNorm(args.q_lora_rank, eps=args.rms_norm_eps)
+            self.q_up_proj = nn.Linear(args.q_lora_rank, self.q_size, bias=False)
+        else:
+            self.q_proj = nn.Linear(args.hidden_size, self.q_size, bias=False)
         if not self.is_ced_consumer:
             self.k_proj = nn.Linear(args.hidden_size, self.kv_size, bias=False)
             self.v_proj = nn.Linear(args.hidden_size, self.kv_size, bias=False)
@@ -467,6 +524,7 @@ class Attention(nn.Module):
         )
         self.out_proj = output_projection(self.q_size, args.hidden_size, bias=False)
         self.rope = _make_rope(args, layer_type)
+        self.indexer = QSAIndexer(args) if args.qsa_enabled and not self.is_sliding else None
 
     def _attention_output(self, x: mx.array, output: mx.array) -> mx.array:
         if (
@@ -489,20 +547,28 @@ class Attention(nn.Module):
         cache: Any | None = None,
         shared_kv: _KVState | None = None,
         positions: mx.array | None = None,
+        *,
+        index_cache: ArraysCache | None = None,
     ) -> tuple[mx.array, _KVState]:
         batch, length, _ = x.shape
-        queries = self.q_up_proj(self.q_down_layernorm(self.q_down_proj(x)))
+        if hasattr(self, "q_proj"):
+            queries = self.q_proj(x)
+        else:
+            queries = self.q_up_proj(self.q_down_layernorm(self.q_down_proj(x)))
         queries = mx.contiguous(
             queries.reshape(batch, length, self.n_heads, self.head_dim).transpose(
                 0, 2, 1, 3
             )
         )
+        projected = None
         if self.is_ced_consumer:
             if shared_kv is None:
                 raise ValueError("CED consumer requires the producer's KV state")
             state = shared_kv
         else:
             offset = cache.offset if cache is not None else 0
+            if self.indexer is not None and cache is not None and type(cache) is not KVCache:
+                raise ValueError("Spark3 QSA requires an ordinary unquantized KVCache")
             if isinstance(offset, mx.array):
                 # Batch caches update their offset array in place. Preserve
                 # the pre-append positions for this layer and its consumers.
@@ -523,12 +589,33 @@ class Attention(nn.Module):
             )
             keys = self._apply_rope(mx.contiguous(keys), offset, positions)
             values = mx.contiguous(values)
+            index_keys = None
+            if self.indexer is not None:
+                projected = self.indexer.index_qk_proj(x)
+                index_keys = self.indexer.append_keys(
+                    projected[..., self.indexer.q_size :], self.rope, offset, positions, index_cache
+                )
+                projected = projected[..., : self.indexer.q_size]
             if cache is not None:
                 keys, values = cache.update_and_fetch(keys, values)
-            state = _KVState(keys, values, offset, mask, cache)
+            state = _KVState(keys, values, offset, mask, cache, index_keys)
 
         queries = self._apply_rope(queries, state.offset, positions)
-        output = self._try_swa_prefill(queries, state)
+        output = None
+        if self.indexer is not None:
+            if state.index_keys is None:
+                raise ValueError("Spark3 QSA consumer requires the producer's index keys")
+            end = state.offset + length
+            if end // self.indexer.ratio > self.indexer.block_budget:
+                index_q = self.indexer.project_queries(
+                    x, self.rope, state.offset, positions, projected,
+                )
+                output = self.indexer.attend(
+                    queries, state.keys, state.values, index_q, state.index_keys,
+                    state.offset, self.scale,
+                )
+        else:
+            output = self._try_swa_prefill(queries, state)
         if output is None:
             output = self._native_sdpa(queries, state)
         if self.headwise_attn_output_gate:
@@ -631,12 +718,13 @@ class TransformerBlock(nn.Module):
         residual = x + attention_output
         return residual + self.mlp(self.post_attention_layernorm(residual))
 
-    def __call__(self, x, cache=None, shared_kv=None, positions=None):
+    def __call__(self, x, cache=None, shared_kv=None, positions=None, *, index_cache=None):
         attention_output, state = self.self_attn(
             self.input_layernorm(x),
             cache=cache,
             shared_kv=shared_kv,
             positions=positions,
+            index_cache=index_cache,
         )
         return self._ffn(x, attention_output), state
 
@@ -653,19 +741,26 @@ class Spark3Model(nn.Module):
         self.cache_layer_ids = tuple(
             i for i in range(args.num_hidden_layers) if not args.is_ced_consumer(i)
         )
+        self.index_cache_layer_ids = tuple(
+            i for i in self.cache_layer_ids if self.layers[i].self_attn.indexer is not None
+        )
 
     def __call__(
         self, inputs, cache=None, input_embeddings=None, positions=None, *,
         prefill_keep_tokens=None, ced_prefix_only=False,
     ):
-        expected = len(self.cache_layer_ids) + int(self.args.uses_mrope)
+        owner_count = len(self.cache_layer_ids)
+        index_end = owner_count + len(self.index_cache_layer_ids)
+        expected = index_end + int(self.args.uses_mrope)
         if cache is None:
             cache = [None] * expected
         elif len(cache) != expected:
             raise ValueError(
-                f"Expected {expected} owner cache entries (including mRoPE state), "
+                f"Expected {expected} owner cache entries (including index and mRoPE state), "
                 f"got {len(cache)}"
             )
+        if self.args.qsa_enabled and cache[0] is not None and isinstance(cache[0].offset, mx.array):
+            raise ValueError("Spark3 QSA requires a shared cache offset across the batch")
         hidden_states = (
             input_embeddings if input_embeddings is not None else self.embedding(inputs)
         )
@@ -693,7 +788,10 @@ class Spark3Model(nn.Module):
                 position_cache[0] = (
                     positions.max(axis=(0, 2)) + 1 - (mx.array(offset) + length)
                 )
-        owner_caches = iter(cache[: len(self.cache_layer_ids)])
+        owner_caches = iter(cache[:owner_count])
+        index_caches = dict(zip(
+            self.index_cache_layer_ids, cache[owner_count:index_end], strict=True
+        ))
         source = self.args.kv_source_layer_ids
         tail_start = source + 1 if prefill_keep_tokens is not None else len(self.layers)
         shared_kv = None
@@ -719,6 +817,7 @@ class Spark3Model(nn.Module):
                 cache=layer_cache,
                 shared_kv=shared_kv if consumer else None,
                 positions=positions,
+                index_cache=index_caches.get(i),
             )
             if i == source:
                 shared_kv = state
@@ -850,9 +949,11 @@ class Model(nn.Module):
 
     @property
     def quant_predicate(self):
-        # Keep the reference ViT and head gates at checkpoint precision.
+        # Keep the reference ViT, head gates and index projections at checkpoint precision.
         return lambda path, module: (
-            not (path.startswith("model.visual.") or path.endswith("self_attn.g_proj"))
+            not (path.startswith("model.visual.") or path.endswith(
+                ("self_attn.g_proj", "indexer.index_qk_proj")
+            ))
         )
 
     def make_cache(self):
@@ -862,6 +963,8 @@ class Model(nn.Module):
             else KVCache()
             for i in self.model.cache_layer_ids
         ]
+        # Each QSA owner stores compressed keys, pending raw keys and mRoPE positions.
+        caches.extend(ArraysCache(3) for _ in self.model.index_cache_layer_ids)
         if self.args.uses_mrope:
             caches.append(ArraysCache(1))
         return caches
@@ -882,8 +985,24 @@ class Model(nn.Module):
             for name, value in weights.items()
             if not name.startswith(("draft_model.", *ignored_kv))
         }
-        if any(".self_attn.q_k_v_proj." in name for name in weights):
-            raise ValueError("Spark3 requires factorized Q and separate K/V weights")
+        for name in tuple(weights):
+            if ".self_attn.q_k_v_proj." not in name:
+                continue
+            if self.args.apply_q_lora:
+                raise ValueError("Spark3 requires factorized Q and separate K/V weights")
+            prefix, suffix = name.split(".q_k_v_proj.", 1)
+            layer_id = int(prefix.split(".")[2])
+            attn = self.layers[layer_id].self_attn
+            fused = weights.pop(name)
+            q_size, kv_size = attn.q_size, attn.kv_size
+            if fused.shape[0] != q_size + 2 * kv_size and not (
+                attn.is_ced_consumer and fused.shape[0] == q_size
+            ):
+                raise ValueError(f"Invalid fused Spark3 QKV shape for {name}: {fused.shape}")
+            weights[f"{prefix}.q_proj.{suffix}"] = fused[:q_size]
+            if not attn.is_ced_consumer:
+                weights[f"{prefix}.k_proj.{suffix}"] = fused[q_size : q_size + kv_size]
+                weights[f"{prefix}.v_proj.{suffix}"] = fused[q_size + kv_size :]
         if (
             "model.embed_tokens.weight" in weights
             and "model.embedding.weight" not in weights

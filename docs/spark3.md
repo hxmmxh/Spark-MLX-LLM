@@ -3,14 +3,15 @@
 ### Spark3 / Spark X3
 
 `spark_mlx_llm/spark3.py` supports `Spark3ForCausalLM` checkpoints with
-`model_type: spark3`. The SWA/FULL model matches the Spark3 vLLM plugin.
+`model_type: spark3`. It supports SWA, full attention and QSA.
 
 The Spark3 model, MLP, attention, RoPE, residual blocks and quantization adapters
 are defined independently in this module; it does not import or subclass the
 Spark2_5 implementation.
 
-- Factorized query projection: `q_down_proj -> RMSNorm -> q_up_proj -> RoPE`.
-  A positive `q_lora_rank` matching the checkpoint is required.
+- Factorized query projection follows `q_down_proj -> RMSNorm -> q_up_proj -> RoPE`
+  and requires a positive `q_lora_rank` matching the checkpoint. QSA also accepts
+  direct query projection, including checkpoints with fused `q_k_v_proj` weights.
 - Separate K/V projections, MQA/GQA, partial non-interleaved RoPE, optional
   head-wise sigmoid output gates, and GELU-gated MLPs.
 - Per-layer sliding/full attention and tied or independent output embeddings.
@@ -46,6 +47,26 @@ both architectures for text inference. Native MLX affine weight quantization
 keeps head-gate projections at source precision. The unified `spark-mlx convert`
 command remains Spark2_5-only; use the Spark3 quantization tool below for X3
 checkpoints.
+
+### QSA
+
+当 checkpoint 提供全部五个 `indexer_*` 参数时，所有 `full_attention` 层启用 QSA。
+配置也接受 `qwen_sparse_attention` 层类型和同名 RoPE 分组。QSA 的主注意力与
+indexer 使用同一套 RoPE 或 mRoPE 配置。`apply_q_lora=true` 使用低秩 Q，
+QSA checkpoint 省略该字段或设为 `false` 时使用直接 Q 投影。
+
+索引器每积累 `indexer_compress_ratio` 个 token，就把索引键取均值、做 RMSNorm，
+再用块首 token 的坐标旋转。每个查询按索引头的 `sum(ReLU(q · k)) / sqrt(d)`
+为完整历史块打分，最多选择 `indexer_budget / indexer_compress_ratio` 块，同分时优先选较早的块。
+主注意力读取这些块的原始 KV，并始终包含当前未满块中满足因果条件的 token。
+
+单请求 BF16 推理可通过 `load(path, model_config={"qsa_block_attention": True})` 启用块索引 attention。
+该内核在 M5 系列 GPU 上直接读取主 KV，支持 16 或 32 个查询头、1 个 KV 头、头维度 256、
+块长 4 和 2048 token 预算。该选项默认关闭。分段 softmax 和 BF16 权重舍入可能改变接近并列的 token 排序。
+
+CED 源层维护主 KV、压缩索引键和未满块状态。后续 QSA 消费层共用这些缓存，
+使用自己的索引 query 选块。`model.make_cache()` 按物理拥有层添加索引缓存，
+支持跨 chunk、逐 token decode 和 MLX-LM prompt cache 保存与恢复。
 
 ### 尾部 prefill
 
