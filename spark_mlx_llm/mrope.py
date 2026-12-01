@@ -24,12 +24,16 @@ class MultimodalRoPE(nn.Module):
         # Derived constants must not become checkpoint parameters.
         self._axes = mx.array(axes)
         self._frequencies = base ** (-mx.arange(pairs, dtype=mx.float32) / pairs)
+        self._coefficient_key = (dims, base, tuple(section), interleaved)
 
-    def __call__(self, x, positions):
-        # x: [batch, heads, length, dim], positions: [3, batch, length].
+    def coefficients(self, positions):
         angles = positions[self._axes].transpose(1, 2, 0).astype(mx.float32)
         angles = angles * self._frequencies
-        cos, sin = mx.cos(angles)[:, None], mx.sin(angles)[:, None]
+        return mx.cos(angles)[:, None], mx.sin(angles)[:, None]
+
+    def rotate(self, x, coefficients):
+        # x: [batch, heads, length, dim].
+        cos, sin = coefficients
         half = self.dims // 2
         a, b = (
             x[..., :half].astype(mx.float32),
@@ -37,6 +41,9 @@ class MultimodalRoPE(nn.Module):
         )
         rotated = mx.concatenate([a * cos - b * sin, b * cos + a * sin], axis=-1)
         return mx.concatenate([rotated.astype(x.dtype), x[..., self.dims :]], axis=-1)
+
+    def __call__(self, x, positions):
+        return self.rotate(x, self.coefficients(positions))
 
 
 def build_mrope_positions(length, grids, offsets, merge_size=2):

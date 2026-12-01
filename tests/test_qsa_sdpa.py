@@ -1,11 +1,13 @@
 """Direct block-KV attention must preserve token visibility and cache offsets."""
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
+from spark_mlx_llm import _qsa
 from spark_mlx_llm.ops import _qsa_score, _qsa_sdpa
 from spark_mlx_llm.spark3 import Model, ModelArgs
 
@@ -121,3 +123,74 @@ def test_incomplete_first_block_and_masked_nan():
     ids = mx.array([[[999]]], mx.uint32)
     tail = _qsa_sdpa.block_attention(q[:, :, :1], k, v, ids, mx.array([6]), 4, 0.0625)
     np.testing.assert_array_equal(np.asarray(tail.astype(mx.float32)), 4.0)
+
+
+@pytest.mark.parametrize("length", [2052, 2053, 2054, 2055])
+def test_decode_visible_row_keeps_exact_block_order_and_tail(length):
+    indexer = _qsa.QSAIndexer(SimpleNamespace(
+        indexer_n_heads=4, indexer_head_dim=128, indexer_compress_ratio=4,
+        indexer_budget=2048, hidden_size=8, rms_norm_eps=1e-6,
+    ))
+    mx.random.seed(length)
+    q, k, v, iq, ik = [
+        mx.random.normal(shape).astype(mx.bfloat16)
+        for shape in ((1, 16, 1, 256), (1, 1, length, 256), (1, 1, length, 256),
+                      (1, 1, 4, 128), (1, length // 4, 128))
+    ]
+    pos = mx.array([length - 1])
+    ids, _ = _qsa._score_blocks(iq, ik, pos, 4, 512, score_fn=_qsa_score.score_blocks)
+    scores = _qsa_score.score_blocks(iq, ik)
+    assert mx.array_equal(ids, _qsa.select_decode_blocks(scores, 512)).item()
+    reference = _qsa_sdpa.block_attention(q, k, v, ids, pos, 4, 0.0625)
+    with patch.object(_qsa, "select_decode_blocks", wraps=_qsa.select_decode_blocks) as selected:
+        actual = indexer._attend_blocks(q, k, v, iq, ik, length - 1, 0.0625)
+        selected.assert_called_once()
+        assert mx.array_equal(actual, reference).item()
+        # A caller can expose an earlier query and retain future KV in storage.
+        indexer._attend_blocks(q, k, v, iq, ik, length - 2, 0.0625)
+        selected.assert_called_once()
+
+
+def test_short_decode_rotates_main_and_index_heads_at_independent_mrope_positions():
+    from mlx import nn
+    from spark_mlx_llm.mrope import MultimodalRoPE
+    from spark_mlx_llm.ops import _qsa_decode, _qsa_query
+
+    mx.random.seed(64)
+    rope = MultimodalRoPE(64, 10000, [11, 11, 10], interleaved=True)
+    norm = nn.RMSNorm(128, eps=1e-6)
+    norm.weight = mx.random.normal((128,)).astype(mx.bfloat16)
+    attn = SimpleNamespace(rope=rope, indexer=SimpleNamespace(q_layernorm=norm))
+    pos = mx.array([3, 4095, 16000]).reshape(3, 1, 1)
+    q = mx.random.normal((1, 1, 4096)).astype(mx.bfloat16)
+    projected = mx.random.normal((1, 1, 640)).astype(mx.bfloat16)
+    k = mx.random.normal((1, 1, 256)).astype(mx.bfloat16)
+    iq = _qsa_query.normalize_and_rotate(projected[..., :512], norm, rope, 4095, pos)
+    for key in (None, k):
+        expected = [rope(q.reshape(1, 16, 1, 256), pos), iq]
+        if key is not None:
+            expected.append(rope(key.reshape(1, 1, 1, 256), pos))
+        result = _qsa_decode._rotate(attn, q, projected, pos, key)
+        assert len(expected) == len(result)
+        assert all(mx.array_equal(a, b).item() for a, b in zip(result, expected))
+
+
+def test_decode_merge_rounds_every_bfloat16_gate_like_mlx_sigmoid():
+    # Unit partials and denominator make the merge output equal to the gate.
+    # Cover BF16 rounding boundaries that a short generation rarely crosses.
+    heads = 2048
+    partials = mx.ones((1, heads, 1, 256))
+    stats = mx.ones((1, heads, 1, 2))
+    for start in range(0, 2**16, heads):
+        bits = mx.arange(start, start + heads).astype(mx.uint16)
+        logits = bits.view(mx.bfloat16)
+        merged = _qsa_sdpa._merge(True)(
+            inputs=[partials, stats, logits],
+            template=[("T", mx.bfloat16), ("MAX_PARTS", 1)],
+            grid=(256, heads, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(heads, 256)],
+            output_dtypes=[mx.bfloat16],
+        )[0][:, 0]
+        reference = mx.sigmoid(logits.astype(mx.float32)).astype(mx.bfloat16)
+        assert mx.all((merged == reference) | (mx.isnan(merged) & mx.isnan(reference))).item()

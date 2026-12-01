@@ -5,7 +5,7 @@ from mlx import nn
 
 from .mrope import MultimodalRoPE
 from .ops import _qsa_query, _qsa_score, _qsa_sdpa
-from .ops._qsa_topk import select_blocks
+from .ops._qsa_topk import select_blocks, select_decode_blocks
 
 
 class QSAIndexer(nn.Module):
@@ -140,6 +140,20 @@ class QSAIndexer(nn.Module):
         self, queries, keys, values, index_queries, index_keys, offset, scale
     ):
         length = queries.shape[2]
+        # A final single-token query sees every complete block in this KV cache.
+        # CED slices that expose a shorter prefix keep the general causal path.
+        blocks = index_keys.shape[1]
+        if (
+            length == 1 and queries.shape[1] == 16 and type(offset) is int
+            and keys.shape[2] == offset + 1 and blocks == (offset + 1) // self.ratio
+            and self.block_budget < blocks and keys.shape[2] <= 17 * 1024
+            and (self.n_heads, self.head_dim) == (4, 128)
+        ):
+            scores = _qsa_score.score_blocks(index_queries, index_keys)
+            selected = select_decode_blocks(scores, self.block_budget)
+            return _qsa_sdpa.block_attention(
+                queries, keys, values, selected, None, self.ratio, scale
+            )
         # The fused kernel reads the cache directly. Bound the score tensor
         # and keep at most eight rows of split-softmax partials live per call.
         step = max(1, min(8, 2**20 // max(1, index_keys.shape[1] * self.n_heads)))

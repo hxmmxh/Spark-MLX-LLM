@@ -64,6 +64,12 @@ QSA checkpoint 省略该字段或设为 `false` 时使用直接 Q 投影。
 该内核在 M5 系列 GPU 上直接读取主 KV，支持 16 或 32 个查询头、1 个 KV 头、头维度 256、
 块长 4 和 2048 token 预算。该选项默认关闭。分段 softmax 和 BF16 权重舍入可能改变接近并列的 token 排序。
 
+对本地 16 头、2560 隐藏维、索引预算 2048 的 X3 QSA 配置，启用 `qsa_block_attention=True` 后，
+匹配的 M5 Pro W4/G32 模型在单请求、单行、KV 长度 2048–17408 的前向中启用优化的输出投影、FFN 和 mRoPE 系数复用。
+显式设置 `tuned_out_mlp=False` 可关闭这组自动优化。`tuned_out_mlp="decode"` 可显式对支持的单行前向启用投影和 FFN。KV 长度为 2052–17408 时，匹配的 16 头 QSA 层打包低秩 Q 和主 K/V 投影，独立计算索引与门控投影，
+在一次 Metal 派发中计算主 Q/K 的 mRoPE 和索引 Q 的归一化与 mRoPE，并在稀疏 attention 归并时写出门控结果。
+索引使用原打分、精确 Top-K 及原有并列分数规则。稀疏分支继续维护压缩键与未满块，可跨过该区间续写。
+
 CED 源层维护主 KV、压缩索引键和未满块状态。后续 QSA 消费层共用这些缓存，
 使用自己的索引 query 选块。`model.make_cache()` 按物理拥有层添加索引缓存，
 支持跨 chunk、逐 token decode 和 MLX-LM prompt cache 保存与恢复。

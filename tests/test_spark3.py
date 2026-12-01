@@ -43,6 +43,39 @@ def make_args(**overrides):
     return ModelArgs(**config)
 
 
+def test_short_decode_auto_config_and_explicit_override():
+    config = dict(
+        hidden_size=2560, intermediate_size=10240, num_attention_heads=16,
+        num_key_value_heads=1, q_lora_rank=1024, head_dim=256,
+        rope_parameters={
+            "full_attention": {"partial_rotary_factor": 0.25, "mrope_section": [11, 11, 10]},
+            "sliding_attention": {"partial_rotary_factor": 1.0, "mrope_section": [43, 43, 42]},
+        },
+    )
+    assert make_args(**config).tuned_out_mlp is False
+    config.update(indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=128,
+                  indexer_budget=2048, indexer_compress_ratio=4)
+    assert make_args(**config).tuned_out_mlp is False
+    assert make_args(**config, qsa_block_attention=True).tuned_out_mlp == "short_qsa"
+    assert make_args(**config, qsa_block_attention=True, tuned_out_mlp=False).tuned_out_mlp is False
+
+
+def test_decode_only_out_mlp_routes_single_request_token(monkeypatch):
+    block = spark3.TransformerBlock(make_args(tuned_out_mlp="decode"), 0).eval()
+    shapes = []
+
+    def observe(block, x):
+        shapes.append(x.shape)
+        return None
+
+    monkeypatch.setattr(spark3._out_mlp, "prepare", observe)
+    for shape in ((1, 8, 16), (2, 1, 16), (1, 1, 16)):
+        block(mx.zeros(shape))
+    assert shapes == [(1, 1, 16)]
+    with pytest.raises(ValueError, match="tuned_out_mlp"):
+        make_args(tuned_out_mlp="prefill")
+
+
 @pytest.fixture(params=["cpu", "metal"])
 def device(request):
     if request.param == "metal" and not mx.metal.is_available():

@@ -108,12 +108,13 @@ for (uint i = first; i < stop; ++i) {
 
 @cache
 def _kernel(stage):
-    inputs = ["scores", "complete"]
+    inputs = ["scores"] if stage == "decode" else ["scores", "complete"]
     outputs = ["indices"]
-    setup = """
+    visible = "width" if stage == "decode" else "complete[row % scores_shape[1]]"
+    setup = f"""
         const uint width = scores_shape[2];
         const uint row = threadgroup_position_in_grid.y;
-        const uint visible = complete[row % scores_shape[1]];
+        const uint visible = {visible};
         auto src = scores + size_t(row) * width;
         device uint* dst = indices + size_t(row) * K;
     """
@@ -198,4 +199,16 @@ def select_blocks(scores, complete, k):
         output_shapes=[(b, q, k)],
         output_dtypes=[mx.uint32],
         **params,
+    )[0]
+
+
+def select_decode_blocks(scores, k):
+    """Select from a single, fully visible row of at most 8192 Metal scores."""
+    return _kernel("decode")(
+        inputs=[scores],
+        template=[("K", k), ("THREADS", 256), ("TILE", 8192)],
+        grid=(256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, 1, k)],
+        output_dtypes=[mx.uint32],
     )[0]

@@ -12,12 +12,22 @@ const uint row = thread_position_in_grid.z, lane = thread_index_in_simdgroup;
 const uint fm = ((lane >> 2) & 4) | ((lane >> 1) & 3);
 const uint fn = (((lane >> 2) & 2) | (lane & 1)) * 4;
 const uint heads = q_shape[1], k = ids_shape[2];
-const uint last = positions[row * positions_strides[0]], complete = (last + 1) / RATIO;
+#ifdef QSA_LAST_ROW
+const uint last = keys_shape[2] - 1;
+#else
+const uint last = positions[row * positions_strides[0]];
+#endif
+const uint complete = (last + 1) / RATIO;
 const uint slots = k * RATIO + RATIO - 1, parts = (slots + TILE - 1) / TILE;
 auto token_at = [&](uint slot) -> int {
     if (slot < k * RATIO) {
         uint block = ids[row * ids_strides[1] + (slot / RATIO) * ids_strides[2]];
+#ifdef QSA_LAST_ROW
+        // Every selected block is complete and visible to the final query.
+        return int(block * RATIO + slot % RATIO);
+#else
         return block < complete ? int(block * RATIO + slot % RATIO) : -1;
+#endif
     }
     uint token = complete * RATIO + slot - k * RATIO;
     return slot < slots && token <= last ? int(token) : -1;
@@ -158,29 +168,37 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 float total = 0.f;
 for (uint i = 0; i < parts; ++i)
     total = fma(partial[(base + i) * 256 + tid], factors[i], total);
-out[(size_t(head) * partial_shape[0] + row) * 256 + tid] = T(total);
+T result = T(total);
+#ifdef QSA_OUTPUT_GATE
+// Match MLX Sigmoid's FP32 expression before rounding the gate to BF16.
+float gate_logit = float(gates[head]);
+float y = 1.f / (1.f + metal::precise::exp(metal::abs(gate_logit)));
+T gate = T(gate_logit < 0.f ? y : 1.f - y);
+result = T(float(result) * float(gate));
+#endif
+out[(size_t(head) * partial_shape[0] + row) * 256 + tid] = result;
 """
 
 
 @cache
-def _partial():
+def _partial(last_row=False):
     return mx.fast.metal_kernel(
-        name="spark_qsa_block_attention",
-        input_names=["q", "keys", "values", "ids", "positions", "scale"],
+        name="spark_qsa_decode_attention" if last_row else "spark_qsa_block_attention",
+        input_names=["q", "keys", "values", "ids", *([] if last_row else ["positions"]), "scale"],
         output_names=["partial", "stats"],
         header=WIDE_MMA32,
         ensure_row_contiguous=False,
-        source=_PARTIAL,
+        source=("#define QSA_LAST_ROW\n" if last_row else "") + _PARTIAL,
     )
 
 
 @cache
-def _merge():
+def _merge(gated=False):
     return mx.fast.metal_kernel(
-        name="spark_qsa_merge_attention",
-        input_names=["partial", "stats"],
+        name="spark_qsa_merge_gated_attention" if gated else "spark_qsa_merge_attention",
+        input_names=["partial", "stats", "gates"] if gated else ["partial", "stats"],
         output_names=["out"],
-        source=_MERGE,
+        source=("#define QSA_OUTPUT_GATE\n" if gated else "") + _MERGE,
     )
 
 
@@ -198,7 +216,8 @@ def supports(q, keys, values, ratio, budget):
     )
 
 
-def block_attention(q, keys, values, ids, positions, ratio, scale, *, tile=None):
+def block_attention(q, keys, values, ids, positions, ratio, scale, *, tile=None, gates=None):
+    """Use positions=None only for a final query with fully visible, valid block IDs."""
     _, heads, rows, dim = q.shape
     if ids.shape[-1] == 0:
         # Before the first complete block, block zero is masked by complete=0.
@@ -211,16 +230,17 @@ def block_attention(q, keys, values, ids, positions, ratio, scale, *, tile=None)
         else:
             tile = 64 if rows == 1 else 128
     parts = (ids.shape[-1] * ratio + ratio - 1 + tile - 1) // tile
-    partial, stats = _partial()(
-        inputs=[q, keys, values, ids, positions, scale],
+    last_row = positions is None
+    partial, stats = _partial(last_row)(
+        inputs=[q, keys, values, ids, *([] if last_row else [positions]), scale],
         template=[("T", q.dtype), ("RATIO", ratio), ("TILE", tile)],
         grid=(parts * 32, heads // 16, rows),
         threadgroup=(32, 1, 1),
         output_shapes=[(rows, heads, parts, dim), (rows, heads, parts, 2)],
         output_dtypes=[mx.float32, mx.float32],
     )
-    return _merge()(
-        inputs=[partial, stats],
+    return _merge(gates is not None)(
+        inputs=[partial, stats, gates] if gates is not None else [partial, stats],
         template=[("T", q.dtype), ("MAX_PARTS", 1 << (parts - 1).bit_length())],
         grid=(dim, heads, rows),
         threadgroup=(dim, 1, 1),

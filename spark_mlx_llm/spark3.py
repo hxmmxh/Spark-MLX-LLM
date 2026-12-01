@@ -23,7 +23,7 @@ from mlx_lm.models.cache import ArraysCache, KVCache, RotatingKVCache
 from ._qsa import QSAIndexer
 from .kv_cache import _UnquantizedRotatingKVCache
 from .mrope import MultimodalRoPE, build_mrope_positions
-from .ops import _attention_gate, _out_mlp, _swa_decode, _swa_prefill
+from .ops import _attention_gate, _out_mlp, _qsa_decode, _swa_decode, _swa_prefill
 from .ops._ffn_gate_up import _PACKED_FFN_ROWS, _packed_ffn, _packed_w4_gate_up
 from .ops._residual_rms import add_rms
 from .ops.sdpa import SDPAConfig, dispatch_sdpa
@@ -61,6 +61,7 @@ class ModelArgs(BaseModelArgs):
     image_token: str | None = None
     swa_prefill_kv_skip: bool = True
     swa_decode_gate: bool = True
+    share_mrope_coefficients: bool = False
     fused_quantized_sdpa: bool = True
     fused_quantized_sdpa_prefill: bool | None = None
     qsa_block_attention: bool = False
@@ -69,7 +70,7 @@ class ModelArgs(BaseModelArgs):
     indexer_head_dim: int | None = None
     indexer_budget: int | None = None
     indexer_compress_ratio: int | None = None
-    tuned_out_mlp: bool = False
+    tuned_out_mlp: bool | Literal["decode", "short_qsa"] | None = None
     out_mlp_layout: Literal["dual", "shared"] = "dual"
 
     @classmethod
@@ -105,10 +106,10 @@ class ModelArgs(BaseModelArgs):
         SDPAConfig.validate_values(sdpa_values)
         if self.out_mlp_layout not in ("dual", "shared"):
             raise ValueError("out_mlp_layout must be 'dual' or 'shared'")
-        if type(self.tuned_out_mlp) is not bool:
-            raise ValueError("tuned_out_mlp must be a boolean")
         if type(self.qsa_block_attention) is not bool:
             raise ValueError("qsa_block_attention must be a boolean")
+        if type(self.share_mrope_coefficients) is not bool:
+            raise ValueError("share_mrope_coefficients must be a boolean")
         if self.model_type != "spark3":
             raise ValueError(f"Expected model_type 'spark3', got {self.model_type!r}")
         for name in (
@@ -213,6 +214,19 @@ class ModelArgs(BaseModelArgs):
                     )
             elif rope_type == "mrope" or params.get("mrope_interleaved", False):
                 raise ValueError("mRoPE requires mrope_section")
+        if self.tuned_out_mlp is None:
+            # Keep the ordinary model path and explicit False overrides unchanged.
+            matched = (
+                self.qsa_enabled and self.qsa_block_attention and self.uses_mrope
+                and (self.hidden_size, self.q_lora_rank, self.intermediate_size) == (2560, 1024, 10240)
+                and (self.num_attention_heads, self.num_key_value_heads, self.head_dim) == (16, 1, 256)
+                and (self.indexer_n_heads, self.indexer_head_dim, self.indexer_budget,
+                     self.indexer_compress_ratio) == (4, 128, 2048, 4)
+            )
+            self.tuned_out_mlp = "short_qsa" if matched else False
+        elif type(self.tuned_out_mlp) is not bool and self.tuned_out_mlp not in ("decode", "short_qsa"):
+            raise ValueError("tuned_out_mlp must be a boolean, 'decode' or 'short_qsa'")
+
         if self.qsa_enabled:
             if self.indexer_kv_heads != 1:
                 raise ValueError("Spark3 QSA requires indexer_kv_heads=1")
@@ -559,6 +573,10 @@ class Attention(nn.Module):
         self.out_proj = output_projection(self.q_size, args.hidden_size, bias=False)
         self.rope = _make_rope(args, layer_type)
         self.indexer = QSAIndexer(args) if args.qsa_enabled and not self.is_sliding else None
+        self.qsa_short_decode = (
+            self.indexer is not None and args.qsa_block_attention
+            and args.tuned_out_mlp in ("decode", "short_qsa")
+        )
 
     def _attention_output(self, x: mx.array, output: mx.array) -> mx.array:
         if (
@@ -582,10 +600,15 @@ class Attention(nn.Module):
         shared_kv: _KVState | None = None,
         positions: mx.array | None = None,
         *,
+        mrope_coefficients: tuple[mx.array, mx.array] | None = None,
         index_cache: ArraysCache | None = None,
         out_mlp_weights=None,
     ) -> tuple[mx.array, _KVState]:
         batch, length, _ = x.shape
+        if self.qsa_short_decode and out_mlp_weights is not None and length == 1:
+            decoded = _qsa_decode.try_decode(self, x, cache, shared_kv, positions, index_cache, out_mlp_weights)
+            if decoded is not None:
+                return decoded
         if hasattr(self, "q_proj"):
             queries = self.q_proj(x)
         else:
@@ -622,7 +645,9 @@ class Attention(nn.Module):
                 .reshape(batch, length, self.n_kv_heads, self.head_dim)
                 .transpose(0, 2, 1, 3)
             )
-            keys = self._apply_rope(mx.contiguous(keys), offset, positions)
+            keys = self._apply_rope(
+                mx.contiguous(keys), offset, positions, mrope_coefficients
+            )
             values = mx.contiguous(values)
             index_keys = None
             if self.indexer is not None:
@@ -635,7 +660,7 @@ class Attention(nn.Module):
                 keys, values = cache.update_and_fetch(keys, values)
             state = _KVState(keys, values, offset, mask, cache, index_keys)
 
-        queries = self._apply_rope(queries, state.offset, positions)
+        queries = self._apply_rope(queries, state.offset, positions, mrope_coefficients)
         if (
             self.swa_decode_gate
             and not self.training
@@ -731,7 +756,9 @@ class Attention(nn.Module):
             return _swa_prefill.try_prefill(queries, state.keys, state.values)
         return None
 
-    def _apply_rope(self, x, offset, positions):
+    def _apply_rope(self, x, offset, positions, coefficients=None):
+        if coefficients is not None:
+            return self.rope.rotate(x, coefficients)
         if isinstance(self.rope, MultimodalRoPE):
             return self.rope(x, positions)
         return self.rope(x, offset=offset)
@@ -794,15 +821,25 @@ class TransformerBlock(nn.Module):
         residual = x + attention_output
         return residual + self.mlp(self.post_attention_layernorm(residual))
 
-    def __call__(self, x, cache=None, shared_kv=None, positions=None, *, index_cache=None):
+    def __call__(
+        self, x, cache=None, shared_kv=None, positions=None, *, mrope_coefficients=None,
+        index_cache=None,
+    ):
         weights = None
-        if self.tuned_out_mlp and type(self.self_attn) is Attention and type(self.mlp) is MLP:
+        use_tuned = self.tuned_out_mlp is True or (
+            self.tuned_out_mlp == "decode" and x.shape[:2] == (1, 1)
+        )
+        if self.tuned_out_mlp == "short_qsa" and x.shape[:2] == (1, 1):
+            offset = shared_kv.offset if shared_kv is not None else getattr(cache, "offset", None)
+            use_tuned = _qsa_decode.short_context(offset)
+        if use_tuned and type(self.self_attn) is Attention and type(self.mlp) is MLP:
             weights = _out_mlp.prepare(self, x)
         attention_output, state = self.self_attn(
             self.input_layernorm(x),
             cache=cache,
             shared_kv=shared_kv,
             positions=positions,
+            mrope_coefficients=mrope_coefficients,
             index_cache=index_cache,
             **({"out_mlp_weights": weights[0]} if weights is not None else {}),
         )
@@ -849,6 +886,7 @@ class Spark3Model(nn.Module):
         )
         block_length = hidden_states.shape[1]
         skipped = max(0, block_length - prefill_keep_tokens) if prefill_keep_tokens else 0
+        position_tables = None
         if self.args.uses_mrope:
             batch, length = hidden_states.shape[:2]
             offset = cache[0].offset if cache[0] is not None else 0
@@ -871,6 +909,13 @@ class Spark3Model(nn.Module):
                 position_cache[0] = (
                     positions.max(axis=(0, 2)) + 1 - (mx.array(offset) + length)
                 )
+            share_short = (
+                self.args.tuned_out_mlp == "short_qsa" and batch == length == 1
+                and hidden_states.dtype == mx.bfloat16 and mx.default_device() == mx.gpu
+                and _qsa_decode.short_context(offset) and _out_mlp._supported()
+            )
+            if self.args.share_mrope_coefficients or share_short:
+                position_tables = {}
         owner_caches = iter(cache[:owner_count])
         index_caches = dict(zip(
             self.index_cache_layer_ids, cache[owner_count:index_end], strict=True
@@ -885,6 +930,9 @@ class Spark3Model(nn.Module):
                 hidden_states = hidden_states[:, skipped:]
                 if positions is not None:
                     positions = positions[..., skipped:]
+                if position_tables is not None:
+                    # Tables cover only the current span of positions.
+                    position_tables.clear()
                 mask = shared_kv.mask
                 if isinstance(mask, mx.array):
                     mask = mask[..., skipped:, :]
@@ -895,11 +943,20 @@ class Spark3Model(nn.Module):
             layer_cache = None if consumer else next(owner_caches)
             if i >= tail_start and layer.is_sliding:
                 layer_cache = _TailPrefillSWACache(layer_cache, block_length, skipped)
+            coefficients = None
+            if position_tables is not None:
+                rope = layer.self_attn.rope
+                if type(rope) is MultimodalRoPE:
+                    key = rope._coefficient_key
+                    if key not in position_tables:
+                        position_tables[key] = rope.coefficients(positions)
+                    coefficients = position_tables[key]
             hidden_states, state = layer(
                 hidden_states,
                 cache=layer_cache,
                 shared_kv=shared_kv if consumer else None,
                 positions=positions,
+                mrope_coefficients=coefficients,
                 index_cache=index_caches.get(i),
             )
             if i == source:
