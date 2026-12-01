@@ -108,9 +108,11 @@ for (uint i = first; i < stop; ++i) {
 
 @cache
 def _kernel(stage):
-    inputs = ["scores"] if stage == "decode" else ["scores", "complete"]
+    inputs = ["scores"] if stage in ("decode", "suffix") else ["scores", "complete"]
     outputs = ["indices"]
     visible = "width" if stage == "decode" else "complete[row % scores_shape[1]]"
+    if stage == "suffix":
+        visible = "(width * 4 + TAIL - scores_shape[1] + row + 1) / 4"
     setup = f"""
         const uint width = scores_shape[2];
         const uint row = threadgroup_position_in_grid.y;
@@ -202,13 +204,18 @@ def select_blocks(scores, complete, k):
     )[0]
 
 
-def select_decode_blocks(scores, k):
-    """Select from a single, fully visible row of at most 8192 Metal scores."""
-    return _kernel("decode")(
+def select_decode_blocks(scores, k, *, tail=0):
+    """Select visible 4-token blocks for the final 1..8 queries of a single cache."""
+    _, rows, blocks = scores.shape
+    threads = 256 if blocks <= 8192 else 512
+    template = [("K", k), ("THREADS", threads), ("TILE", 8192)]
+    if rows > 1:
+        template.append(("TAIL", tail))
+    return _kernel("decode" if rows == 1 else "suffix")(
         inputs=[scores],
-        template=[("K", k), ("THREADS", 256), ("TILE", 8192)],
-        grid=(256, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(1, 1, k)],
+        template=template,
+        grid=(threads, rows, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(1, rows, k)],
         output_dtypes=[mx.uint32],
     )[0]

@@ -4,8 +4,45 @@ import mlx.core as mx
 from mlx import nn
 
 from .mrope import MultimodalRoPE
-from .ops import _qsa_query, _qsa_score, _qsa_sdpa
+from .ops import _qsa_query, _qsa_score, _qsa_sdpa, _qsa_vector
 from .ops._qsa_topk import select_blocks, select_decode_blocks
+
+
+# Minimum main KV length, row limit for 256..512 queries, row limit for L > 512.
+_PREFILL_ROW_LIMITS = (
+    (72 * 1024, 24, 24),
+    (64 * 1024, 16, 16),
+    (56 * 1024, 24, 16),
+    (48 * 1024, 24, 36),
+    (32 * 1024, 32, 64),
+    (16 * 1024, 24, 64),
+    (4 * 1024, 64, 44),
+)
+
+
+# Minimum KV length, then (query rows, KV tokens per partition) for
+# 256..512 queries and for larger chunks. Indexed by main attention head count.
+_SMALL_PREFILL_GEOMETRY = {
+    8: (
+        (128 * 1024, (256, 544), (64, 416)),
+        (96 * 1024, (96, 544), (64, 416)),
+        (80 * 1024, (96, 416), (96, 416)),
+        (64 * 1024, (192, 544), (64, 416)),
+        (32 * 1024, (64, 416), (64, 416)),
+        (8 * 1024, (64, 416), (72, 416)),
+        (0, (64, 416), (96, 416)),
+    ),
+    16: (
+        (128 * 1024, (256, 352), (64, 544)),
+        (96 * 1024, (24, 416), (64, 416)),
+        (80 * 1024, (96, 416), (88, 576)),
+        (64 * 1024, (96, 416), (64, 416)),
+        (32 * 1024, (64, 416), (64, 416)),
+        (8 * 1024, (64, 416), (96, 416)),
+        (4 * 1024, (64, 416), (128, 544)),
+        (0, (64, 416), (96, 416)),
+    ),
+}
 
 
 class QSAIndexer(nn.Module):
@@ -102,6 +139,11 @@ class QSAIndexer(nn.Module):
             return self._attend_blocks(
                 queries, keys, values, index_queries, index_keys, offset, scale
             )
+        return self._attend_gathered(
+            queries, keys, values, index_queries, index_keys, offset, scale
+        )
+
+    def _attend_gathered(self, queries, keys, values, index_queries, index_keys, offset, scale):
         batch, heads, length, dim = queries.shape
         kv_heads = keys.shape[1]
         slots = self.block_budget * self.ratio + self.ratio - 1
@@ -140,23 +182,60 @@ class QSAIndexer(nn.Module):
         self, queries, keys, values, index_queries, index_keys, offset, scale
     ):
         length = queries.shape[2]
-        # A final single-token query sees every complete block in this KV cache.
-        # CED slices that expose a shorter prefix keep the general causal path.
+        # For a suffix, Top-K and attention can derive each row's position from
+        # the cache shape. Skip padded IDs only when even the first row fills K.
         blocks = index_keys.shape[1]
         if (
-            length == 1 and queries.shape[1] == 16 and type(offset) is int
-            and keys.shape[2] == offset + 1 and blocks == (offset + 1) // self.ratio
-            and self.block_budget < blocks and keys.shape[2] <= 17 * 1024
-            and (self.n_heads, self.head_dim) == (4, 128)
+            1 <= length <= 8
+            and type(offset) is int
+            and keys.shape[2] == offset + length
+            and blocks == keys.shape[2] // 4
+            and (offset + 1) // 4 >= self.block_budget
+            and self.block_budget < blocks <= 32768
+            and (queries.shape[1] != 8 or _qsa_vector.supported_architecture())
+            and (self.n_heads, self.head_dim, self.ratio) == (4, 128, 4)
         ):
             scores = _qsa_score.score_blocks(index_queries, index_keys)
-            selected = select_decode_blocks(scores, self.block_budget)
+            selected = select_decode_blocks(scores, self.block_budget, tail=keys.shape[2] % 4)
+            if queries.shape[1] == 8:
+                return _qsa_vector.attention(queries, keys, values, selected, scale)
             return _qsa_sdpa.block_attention(
                 queries, keys, values, selected, None, self.ratio, scale
             )
-        # The fused kernel reads the cache directly. Bound the score tensor
-        # and keep at most eight rows of split-softmax partials live per call.
-        step = max(1, min(8, 2**20 // max(1, index_keys.shape[1] * self.n_heads)))
+        if queries.shape[1] == 8 and length <= 8:
+            return self._attend_gathered(
+                queries, keys, values, index_queries, index_keys, offset, scale
+            )
+        row_limit, score_budget, tile = 8, 2**20, None
+        heads = queries.shape[1]
+        if (
+            length >= 256 and heads in _SMALL_PREFILL_GEOMETRY
+            and (self.n_heads, self.head_dim) == (4, 128)
+        ):
+            score_budget = 2**25
+            for minimum, short_chunk, long_chunk in _SMALL_PREFILL_GEOMETRY[heads]:
+                if keys.shape[2] >= minimum:
+                    row_limit, tile = short_chunk if length <= 512 else long_chunk
+                    break
+        elif (
+            length >= 256 and heads == 32
+            and self.n_heads == 4 and self.head_dim == 128
+        ):
+            score_budget = 2**21
+            cache_length = keys.shape[2]
+            if cache_length >= 98_304:
+                row_limit = 16
+            elif cache_length >= 4096:
+                score_budget = 2**22
+                # Five 416-token partitions cover 2048 selected tokens plus the causal tail.
+                tile = 416
+                for minimum, short_rows, long_rows in _PREFILL_ROW_LIMITS:
+                    if cache_length >= minimum:
+                        row_limit = short_rows if length <= 512 else long_rows
+                        break
+            else:
+                row_limit, tile = (12, 384) if length <= 512 else (16, 320)
+        step = max(1, min(row_limit, score_budget // max(1, index_keys.shape[1] * self.n_heads)))
         outputs = []
         for start in range(0, length, step):
             stop = min(start + step, length)
@@ -179,6 +258,7 @@ class QSAIndexer(nn.Module):
                     positions,
                     self.ratio,
                     scale,
+                    tile=tile,
                 )
             )
         return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=2)

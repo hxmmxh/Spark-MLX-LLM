@@ -12,8 +12,8 @@ const uint row = thread_position_in_grid.z, lane = thread_index_in_simdgroup;
 const uint fm = ((lane >> 2) & 4) | ((lane >> 1) & 3);
 const uint fn = (((lane >> 2) & 2) | (lane & 1)) * 4;
 const uint heads = q_shape[1], k = ids_shape[2];
-#ifdef QSA_LAST_ROW
-const uint last = keys_shape[2] - 1;
+#ifdef QSA_CACHE_SUFFIX
+const uint last = keys_shape[2] - q_shape[2] + row;
 #else
 const uint last = positions[row * positions_strides[0]];
 #endif
@@ -22,8 +22,8 @@ const uint slots = k * RATIO + RATIO - 1, parts = (slots + TILE - 1) / TILE;
 auto token_at = [&](uint slot) -> int {
     if (slot < k * RATIO) {
         uint block = ids[row * ids_strides[1] + (slot / RATIO) * ids_strides[2]];
-#ifdef QSA_LAST_ROW
-        // Every selected block is complete and visible to the final query.
+#ifdef QSA_CACHE_SUFFIX
+        // Every selected block is complete and visible to this query.
         return int(block * RATIO + slot % RATIO);
 #else
         return block < complete ? int(block * RATIO + slot % RATIO) : -1;
@@ -58,7 +58,9 @@ auto load_frag = [&](auto src, long a, long b, bool2 valid, long stride, uint d)
     }
     return frag;
 };
-const long qa = (head0 + fm) * q_strides[1] + row * q_strides[2], qb = qa + 8 * q_strides[1];
+const long qa = (head0 + fm) * q_strides[1] + row * q_strides[2];
+// The 8-head variant duplicates its Q rows inside the 16-row MMA fragment.
+const long qb = HALF_HEADS ? qa : qa + 8 * q_strides[1];
 constexpr uint pairs = TILE / 32;
 // Compute QK for 16 query heads sharing the same selected tokens.
 Frag<float> scores[pairs * 2];
@@ -127,7 +129,7 @@ for (uint t = 0; t < pairs; ++t) {
     }
 }
 #pragma unroll
-for (uint r = 0; r < 2; ++r) {
+for (uint r = 0; r < (HALF_HEADS ? 1 : 2); ++r) {
     const size_t record = (size_t(row) * heads + head0 + fm + 8 * r) * parts + part;
     den[r] += simd_shuffle_xor(den[r], 1);
     den[r] += simd_shuffle_xor(den[r], 8);
@@ -181,14 +183,14 @@ out[(size_t(head) * partial_shape[0] + row) * 256 + tid] = result;
 
 
 @cache
-def _partial(last_row=False):
+def _partial(cache_suffix=False):
     return mx.fast.metal_kernel(
-        name="spark_qsa_decode_attention" if last_row else "spark_qsa_block_attention",
-        input_names=["q", "keys", "values", "ids", *([] if last_row else ["positions"]), "scale"],
+        name="spark_qsa_decode_attention" if cache_suffix else "spark_qsa_block_attention",
+        input_names=["q", "keys", "values", "ids", *([] if cache_suffix else ["positions"]), "scale"],
         output_names=["partial", "stats"],
         header=WIDE_MMA32,
         ensure_row_contiguous=False,
-        source=("#define QSA_LAST_ROW\n" if last_row else "") + _PARTIAL,
+        source=("#define QSA_CACHE_SUFFIX\n" if cache_suffix else "") + _PARTIAL,
     )
 
 
@@ -205,7 +207,10 @@ def _merge(gated=False):
 def supports(q, keys, values, ratio, budget):
     return (
         q.shape[0] == 1
-        and q.shape[1] in (16, 32)
+        and (
+            q.shape[1] in (16, 32)
+            or (q.shape[1] == 8 and (1 <= q.shape[2] <= 8 or q.shape[2] >= 256))
+        )
         and q.shape[3] == 256
         and keys.shape == values.shape == (1, 1, keys.shape[2], 256)
         and q.dtype == keys.dtype == values.dtype == mx.bfloat16
@@ -217,7 +222,7 @@ def supports(q, keys, values, ratio, budget):
 
 
 def block_attention(q, keys, values, ids, positions, ratio, scale, *, tile=None, gates=None):
-    """Use positions=None only for a final query with fully visible, valid block IDs."""
+    """positions=None denotes a cache suffix with valid causal block IDs in every row."""
     _, heads, rows, dim = q.shape
     if ids.shape[-1] == 0:
         # Before the first complete block, block zero is masked by complete=0.
@@ -225,16 +230,20 @@ def block_attention(q, keys, values, ids, positions, ratio, scale, *, tile=None,
         ids = mx.zeros((1, rows, 1), dtype=mx.uint32)
     if tile is None:
         # Longer caches spread each row's sparse reads over more threadgroups.
-        if keys.shape[2] >= 65536:
+        if keys.shape[2] >= 98_304 and heads == 32 and rows >= 12:
+            # Larger query batches supply parallelism across rows; longer KV tiles
+            # then cut down the number of FP32 partials written for the merge.
+            tile = 256
+        elif keys.shape[2] >= 65536:
             tile = 64 if rows >= 8 else 32
         else:
             tile = 64 if rows == 1 else 128
     parts = (ids.shape[-1] * ratio + ratio - 1 + tile - 1) // tile
-    last_row = positions is None
-    partial, stats = _partial(last_row)(
-        inputs=[q, keys, values, ids, *([] if last_row else [positions]), scale],
-        template=[("T", q.dtype), ("RATIO", ratio), ("TILE", tile)],
-        grid=(parts * 32, heads // 16, rows),
+    cache_suffix = positions is None
+    partial, stats = _partial(cache_suffix)(
+        inputs=[q, keys, values, ids, *([] if cache_suffix else [positions]), scale],
+        template=[("T", q.dtype), ("RATIO", ratio), ("TILE", tile), ("HALF_HEADS", heads == 8)],
+        grid=(parts * 32, (heads + 15) // 16, rows),
         threadgroup=(32, 1, 1),
         output_shapes=[(rows, heads, parts, dim), (rows, heads, parts, 2)],
         output_dtypes=[mx.float32, mx.float32],

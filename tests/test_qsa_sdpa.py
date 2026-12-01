@@ -16,8 +16,12 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("m,h", [(1, 16), (4, 32), (8, 16)])
-def test_block_attention_matches_independent_reference(m, h):
+@pytest.mark.parametrize(
+    "m,h,tile",
+    [(1, 8, 416), (8, 8, 256), (1, 16, None), (4, 32, None), (8, 16, None), (8, 32, 256),
+     (4, 32, 320), (4, 32, 384), (4, 32, 416), (8, 32, 512)],
+)
+def test_block_attention_matches_independent_reference(m, h, tile):
     rng = np.random.default_rng(170 + m)
     n, d = 4099, 256
 
@@ -32,7 +36,7 @@ def test_block_attention_matches_independent_reference(m, h):
     ids = np.r_[0, 1 + rng.choice(n // 4 - 1, size=511, replace=False)]
     ids = np.stack([rng.permutation(ids) for _ in positions]).astype(np.uint32)
     ids_view = mx.array(np.repeat(ids, 2, axis=-1))[None, ..., ::2]
-    got = _qsa_sdpa.block_attention(q, k, v, ids_view, mx.array(positions), 4, 0.0625)
+    got = _qsa_sdpa.block_attention(q, k, v, ids_view, mx.array(positions), 4, 0.0625, tile=tile)
     out = np.asarray(got.astype(mx.float32))
     qq, kk, vv = [np.asarray(a.astype(mx.float32))[0] for a in (q, k, v)]
     for row, pos in enumerate(positions):
@@ -43,6 +47,48 @@ def test_block_attention_matches_independent_reference(m, h):
         p = np.exp(logits - logits.max(axis=-1, keepdims=True))
         expected = (p / p.sum(axis=-1, keepdims=True)) @ vv[0, tokens]
         np.testing.assert_allclose(out[0, :, row], expected, atol=0.012, rtol=0.01)
+
+
+@pytest.mark.parametrize("length,enabled", [(1, True), (8, True), (9, False), (255, False), (256, True)])
+def test_eight_head_dispatch(length, enabled):
+    q = mx.zeros((1, 8, length, 256), mx.bfloat16)
+    kv = mx.zeros((1, 1, 4096, 256), mx.bfloat16)
+    assert _qsa_sdpa.supports(q, kv, kv, 4, 512) == enabled
+
+
+@pytest.mark.parametrize(
+    "heads,context,length,rows,tile",
+    [(32, 4095, 511, 12, 384), (32, 4096, 511, 64, 416), (32, 8192, 2048, 44, 416),
+     (32, 16384, 2047, 64, 416), (32, 32768, 512, 32, 416), (32, 49152, 2047, 36, 416),
+     (32, 65535, 513, 16, 416),
+     (32, 65536, 2047, 16, 416), (32, 73728, 2048, 24, 416),
+     (32, 81920, 512, 24, 416), (32, 98303, 2048, 24, 416),
+     (32, 98304, 512, 16, None), (32, 131072, 2048, 16, None),
+     (32, 4096, 255, 8, None),
+     (8, 4096, 511, 64, 416), (8, 81920, 2047, 96, 416),
+     (16, 4096, 2048, 128, 544), (16, 98304, 511, 24, 416),
+     (16, 131072, 2047, 64, 544), (16, 131072, 511, 256, 352)],
+)
+def test_prefill_geometry_and_final_batch(heads, context, length, rows, tile):
+    indexer = _qsa.QSAIndexer(SimpleNamespace(
+        indexer_n_heads=4, indexer_head_dim=128, indexer_compress_ratio=4,
+        indexer_budget=2048, hidden_size=8, rms_norm_eps=1e-6,
+    ))
+    zero = mx.array(0, mx.bfloat16)
+    q = mx.broadcast_to(zero, (1, heads, length, 256))
+    k = mx.broadcast_to(zero, (1, 1, context, 256))
+    iq = mx.broadcast_to(zero, (1, length, 4, 128))
+    ik = mx.broadcast_to(zero, (1, context // 4, 128))
+
+    with (
+        patch.object(_qsa, "_score_blocks", return_value=(None, None)),
+        patch.object(_qsa_sdpa, "block_attention", side_effect=lambda q, *a, **kw: q) as kernel,
+    ):
+        result = indexer._attend_blocks(q, k, k, iq, ik, context - length, 0.0625)
+    assert result.shape == q.shape
+    assert [(c.args[0].shape[2], c.kwargs["tile"]) for c in kernel.call_args_list] == [
+        (min(rows, length - start), tile) for start in range(0, length, rows)
+    ]
 
 
 def test_fused_cached_model_and_dense_to_sparse_transition():
@@ -149,6 +195,54 @@ def test_decode_visible_row_keeps_exact_block_order_and_tail(length):
         # A caller can expose an earlier query and retain future KV in storage.
         indexer._attend_blocks(q, k, v, iq, ik, length - 2, 0.0625)
         selected.assert_called_once()
+
+
+@pytest.mark.parametrize("rows", range(1, 9))
+@pytest.mark.parametrize("tail", range(4))
+def test_decode_suffix_selects_same_order_and_positions(rows, tail):
+    # Successive rows cross block boundaries, with many ties at the cutoff.
+    blocks = 8193 if tail == 3 else 513
+    total = blocks * 4 + tail
+    pos = mx.arange(total - rows, total)
+    scores = mx.broadcast_to((mx.arange(blocks) % 5).astype(mx.float32), (1, rows, blocks))
+    expected = _qsa.select_blocks(scores, (pos + 1) // 4, 512)
+    actual = _qsa.select_decode_blocks(scores, 512, tail=tail)
+    assert mx.array_equal(actual, expected).item()
+    if (total - rows + 1) // 4 < 512:
+        return  # Padded IDs require the ordinary masked attention kernel.
+    q = mx.ones((1, 8, rows, 256), mx.bfloat16)
+    kv = mx.broadcast_to((mx.arange(total) % 13).astype(mx.bfloat16)[None, None, :, None],
+                         (1, 1, total, 256))
+    def attend(positions):
+        return _qsa_sdpa.block_attention(q, kv, kv, actual, positions, 4, .0625, tile=32)
+    assert mx.array_equal(attend(None), attend(pos)).item()
+
+
+@pytest.mark.parametrize("rows, context, future, fast", [
+    (1, 4099, 0, True), (7, 4098, 0, True), (8, 4100, 0, True),
+    (8, 2052, 0, False), (8, 4099, 3, False),
+])
+def test_indexed_vector_decode_matches_gathered_kv(rows, context, future, fast):
+    if not _qsa._qsa_vector.supported_architecture():
+        pytest.skip("requires the two-pass MLX vector geometry")
+    indexer = _qsa.QSAIndexer(SimpleNamespace(
+        indexer_n_heads=4, indexer_head_dim=128, indexer_compress_ratio=4,
+        indexer_budget=2048, hidden_size=8, rms_norm_eps=1e-6,
+        qsa_block_attention=True,
+    )).eval()
+    mx.random.seed(context + rows)
+    def bf16(shape):
+        return mx.random.normal(shape).astype(mx.bfloat16)
+    q = bf16((1, rows, 8, 512)).transpose(0, 2, 1, 3)[..., ::2]
+    k = bf16((1, 1, context, 512))[..., 1::2]
+    v = bf16((1, 1, context, 256))[:, :, ::-1, :]
+    args = (q, k, v, bf16((1, rows, 4, 128)), bf16((1, context // 4, 128)),
+            context - rows - future, 0.0625)
+    reference = indexer._attend_gathered(*args)
+    with patch.object(_qsa._qsa_vector, "attention", wraps=_qsa._qsa_vector.attention) as kernel:
+        result = indexer.attend(*args)
+        assert kernel.called == fast
+    assert mx.array_equal(result, reference).item()
 
 
 def test_short_decode_rotates_main_and_index_heads_at_independent_mrope_positions():
